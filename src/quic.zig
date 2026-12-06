@@ -880,11 +880,12 @@ pub const Conn = struct {
         const scid_len = r.byte() catch return null;
         if (dcid.len > 20 or scid_len > 20) return null;
         const scid = r.bytes(scid_len) catch return null;
+        if (dcid.len != 0) return null;
         if (v == 0) {
-            try c.versionNegotiation(r.rest);
+            try c.versionNegotiation(scid, r.rest);
             return null;
         }
-        if (first & 0x40 == 0 or v != version or dcid.len != 0) return null;
+        if (first & 0x40 == 0 or v != version) return null;
         const kind: u2 = @truncate(first >> 4);
         if (kind == 3) {
             try c.retry(rest, scid);
@@ -912,8 +913,8 @@ pub const Conn = struct {
         return size;
     }
 
-    fn versionNegotiation(c: *Conn, list: []const u8) !void {
-        if (c.heard or list.len % 4 != 0) return;
+    fn versionNegotiation(c: *Conn, scid: []const u8, list: []const u8) !void {
+        if (c.heard or !c.dcid.eql(scid) or list.len == 0 or list.len % 4 != 0) return;
         var i: usize = 0;
         while (i < list.len) : (i += 4) if (mem.readInt(u32, list[i..][0..4], .big) == version) return;
         try c.end(.failed, "version negotiation");
@@ -1886,6 +1887,26 @@ test "RFC 9001 A.4: a Retry's tag proves it answers the Initial sent" {
 test "RFC 9000 A.3: a truncated packet number widens to the nearest" {
     try testing.expectEqual(0xa82f9b32, decodePn(0xa82f30ea, 0x9b32, 2));
     try testing.expectEqual(0, decodePn(null, 0, 1));
+}
+
+test "RFC 8999 6: a Version Negotiation ends the dial only when it echoes the Initial" {
+    var entropy: [tls13.entropy_len + 8]u8 = undefined;
+    for (&entropy, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
+    entropy[0..8].* = hex("8394c8f03e515708");
+    var c = try Conn.begin(testing.allocator, &entropy, 0);
+    defer c.deinit();
+    var buf: [max_datagram]u8 = undefined;
+    while (c.output(&buf, 0)) |_| {}
+    var delivered: std.ArrayList([]u8) = .empty;
+    defer delivered.deinit(testing.allocator);
+    var blind = hex("80000000000000" ++ "0a0a0a0a");
+    try c.input(&blind, 1, &delivered);
+    var empty = hex("80000000000008" ++ "8394c8f03e515708");
+    try c.input(&empty, 1, &delivered);
+    try testing.expectEqual(null, c.ended);
+    var echoed = hex("80000000000008" ++ "8394c8f03e515708" ++ "0a0a0a0a");
+    try c.input(&echoed, 1, &delivered);
+    try testing.expectEqual(End.failed, c.ended.?);
 }
 
 test "RFC 9000 18.2: a preferred address's connection id follows both addresses" {
