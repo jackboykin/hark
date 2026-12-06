@@ -61,6 +61,9 @@ pub const Exchange = struct {
     /// Held by the cell until the exchange completes.
     wire: []const u8,
     deadline_ns: i64,
+    /// The payer's deadline comes before the wait the server is owed, so a
+    /// timeout says nothing about the server.
+    cut_short: bool = false,
     from: cookie.From = .any,
 };
 
@@ -1506,7 +1509,8 @@ pub const Graph = struct {
         const owed_at = g.now() + patience * state.timeout(false, rounds) * std.time.ns_per_ms;
         const timeout_at = g.now() + patience * state.timeout(uncapped, rounds) * std.time.ns_per_ms;
         const deadline_ns = @min(budget.deadline_ns, timeout_at);
-        sc.* = .{ .id = qid, .sent = query.spelled, .qtype = qtype, .server = addr, .need = need, .case = case, .cookie = offer.sent, .sent_ns = g.now(), .cut_short = budget.deadline_ns <= owed_at, .outcome = outcome };
+        const cut_short = budget.deadline_ns <= owed_at;
+        sc.* = .{ .id = qid, .sent = query.spelled, .qtype = qtype, .server = addr, .need = need, .case = case, .cookie = offer.sent, .sent_ns = g.now(), .cut_short = cut_short, .outcome = outcome };
         g.cell(id).scratch = .{ .exchange = sc };
         const left = try g.edge.send(.{
             .id = id,
@@ -1514,6 +1518,7 @@ pub const Graph = struct {
             .need = need,
             .wire = query.wire,
             .deadline_ns = deadline_ns,
+            .cut_short = cut_short,
             .from = offer.from,
         });
         sc.left = left.from;

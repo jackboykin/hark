@@ -77,6 +77,7 @@ const Carried = struct {
     seq: u32,
     wire: []const u8,
     asked_ns: i64,
+    cut_short: bool,
     wire_id: ?carrier.QueryId = null,
     queued_ns: i64 = 0,
 };
@@ -190,7 +191,7 @@ pub fn carry(s: *Sessions, ex: Exchange) !?na.AddressKey {
     const at = try e.work.create(Carried);
     errdefer e.work.destroy(at);
     const seq = try e.schedule(ex.deadline_ns, .{ .carried = ex.id });
-    at.* = .{ .conn = c, .id = ex.id, .seq = seq, .wire = ex.wire, .asked_ns = e.now_ns };
+    at.* = .{ .conn = c, .id = ex.id, .seq = seq, .wire = ex.wire, .asked_ns = e.now_ns, .cut_short = ex.cut_short };
     s.flights.putAssumeCapacity(ex.id, at);
     s.stats.getPtr(c.carrier).carried += 1;
     c.queued.appendAssumeCapacity(at);
@@ -442,8 +443,9 @@ pub fn flightDue(s: *Sessions, id: CellId, seq: u32) void {
     if (at.seq != seq) return;
     const c = at.conn;
     const queue = &s.edge.queue;
+    const due = !at.cut_short;
     const wire_id = at.wire_id orelse {
-        c.overdue = true;
+        if (due) c.overdue = true;
         _ = c.queued.orderedRemove(mem.findScalar(*Carried, c.queued.items, at).?);
         s.stats.getPtr(c.carrier).moved += 1;
         return queue.appendAssumeCapacity(s.completed(at, .moved));
@@ -453,8 +455,11 @@ pub fn flightDue(s: *Sessions, id: CellId, seq: u32) void {
     c.carrier.cancel(wire_id);
     s.stats.getPtr(c.carrier).timed_out += 1;
     queue.appendAssumeCapacity(s.completed(at, .timeout));
-    const heard = c.last_reply_ns orelse return s.drop(c, .failed);
-    if (heard < left_ns or s.retired(c)) return s.drop(c, .closed);
+    if (s.retired(c)) return s.drop(c, .closed);
+    if (due) {
+        const heard = c.last_reply_ns orelse return s.drop(c, .failed);
+        if (heard < left_ns) return s.drop(c, .closed);
+    }
     if (s.unflushed != c) s.flush();
     s.unflushed = c;
 }
@@ -506,7 +511,7 @@ test "a write lost while queries leave the handshake moves each query once" {
     try c.pending.ensureUnusedCapacity(testing.allocator, queries);
     for (0..queries) |i| {
         const at = try testing.allocator.create(Carried);
-        at.* = .{ .conn = c, .id = @intCast(i), .seq = 0, .wire = &wire, .asked_ns = 0 };
+        at.* = .{ .conn = c, .id = @intCast(i), .seq = 0, .wire = &wire, .asked_ns = 0, .cut_short = false };
         try s.flights.put(testing.allocator, at.id, at);
         try c.queued.append(testing.allocator, at);
     }
@@ -633,4 +638,48 @@ test "a spent session keeps its pending to the end while a successor takes the r
     try testing.expect(mem.findScalar(*Conn, s.conns.items, c) == null);
     try testing.expectEqual(1, e.queue.items.len);
     try testing.expect(e.queue.items[0].exchange.completion == .reply);
+}
+
+test "only a deadline the server was due by judges its session" {
+    const testing = std.testing;
+    var e = try Edge.init(testing.allocator);
+    defer e.deinit();
+    try e.enableSessions(53, 853);
+    const s = e.sessions.?;
+    var pair: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) return error.SocketPairFailed;
+    defer sys.close(pair[1]);
+    const secret: tls13.Secret = @splat(1);
+    const server = na.initIp4(.{ 192, 0, 2, 1 }, 53);
+    const c = try testing.allocator.create(Conn);
+    c.* = .{
+        .key = .fromAddress(server),
+        .carrier = .{ .dot = .{
+            .edge = &e,
+            .token = 0,
+            .fd = pair[0],
+            .state = .established,
+            .session = .{ .gpa = testing.allocator, .handshake = null, .phase = .application, .read = .of(&secret), .write = .of(&secret) },
+        } },
+        .local = here,
+        .last_ns = 0,
+        .dial_by_ns = 0,
+    };
+    try s.conns.append(testing.allocator, c);
+    try s.by_server.put(testing.allocator, c.key, .init(.{ .dot = c, .doq = null }));
+    s.setStanding(c.key, .dot, persistence_ns, true);
+    s.setStanding(c.key, .doq, damping_ns, false);
+    const wire = [_]u8{ 0xab, 0xcd, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0x80, 0, 0, 0 };
+
+    const key = c.key;
+    for ([_]bool{ true, false }, 1..) |cut_short, id| {
+        try testing.expect(try s.carry(.{ .id = @intCast(id), .server = server, .need = .datagram, .wire = &wire, .deadline_ns = e.now_ns + std.time.ns_per_ms, .cut_short = cut_short }) != null);
+        s.flush();
+        e.now_ns += std.time.ns_per_ms;
+        s.flightDue(@intCast(id), s.flights.get(@intCast(id)).?.seq);
+        try testing.expectEqual(id, e.queue.items.len);
+        try testing.expect(e.queue.items[id - 1].exchange.completion == .timeout);
+        try testing.expectEqual(cut_short, s.find(key, .dot) == c);
+        try testing.expectEqual(cut_short, s.standing.get(key).?.by.get(.dot).status(e.now_ns) == .capable);
+    }
 }
