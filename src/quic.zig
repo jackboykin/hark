@@ -753,7 +753,6 @@ pub const Conn = struct {
     pub fn cancel(c: *Conn, id: u64) void {
         const st = c.stream(id) orelse return;
         if (st.done) return;
-        st.done = true;
         st.stop = .due;
         c.abandonSend(st);
     }
@@ -766,6 +765,7 @@ pub const Conn = struct {
     }
 
     fn consume(c: *Conn, st: *Stream) void {
+        st.done = true;
         c.credit(st.top);
         c.unbuffer(st);
         c.release(st);
@@ -1034,9 +1034,8 @@ pub const Conn = struct {
                 try c.received(st, final);
                 st.final = final;
                 if (st.done) return c.release(st);
-                st.done = true;
-                try c.emit(.{ .refused = id });
                 c.abandonSend(st);
+                try c.emit(.{ .refused = id });
             },
             // RFC 9250 §4.3.3: STOP_SENDING toward the client is a protocol error.
             0x05 => {
@@ -1165,11 +1164,11 @@ pub const Conn = struct {
         const msg = data[2..];
         if (mem.readInt(u16, msg[0..2], .big) != 0) return error.DoqProtocolError;
         if ((dns.option(msg, dns.edns_opt_tcp_keepalive) catch null) != null) return error.DoqProtocolError;
-        st.done = true;
+        const id = st.id();
         if (st.send == .due) c.owe_sends -= 1;
         st.send = .none;
-        try c.emit(.{ .reply = .{ .id = st.id(), .bytes = msg } });
         c.consume(st);
+        try c.emit(.{ .reply = .{ .id = id, .bytes = msg } });
     }
 
     fn cryptoData(c: *Conn, level: Level, off: u64, data: []const u8) Error!void {
