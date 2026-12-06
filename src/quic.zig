@@ -1875,6 +1875,15 @@ const hex = tls13.hex;
 
 const testing = std.testing;
 
+const sample_dcid = hex("8394c8f03e515708");
+
+fn testBegin() !Conn {
+    var entropy: [tls13.entropy_len + 8]u8 = undefined;
+    for (&entropy, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
+    entropy[0..8].* = sample_dcid;
+    return Conn.begin(testing.allocator, &entropy, 0);
+}
+
 test "RFC 9001 A.2: the client's Initial seals as in the sample" {
     const header = hex("c300000001088394c8f03e5157080000449e00000002");
     var packet: [1200]u8 = @splat(0);
@@ -1888,7 +1897,7 @@ test "RFC 9001 A.2: the client's Initial seals as in the sample" {
         "3900320408ffffffffffffffff05048000ffff07048000ffff08011001048000" ++
         "75300901100f088394c8f03e51570806048000ffff");
     @memcpy(packet[header.len..][0..payload.len], &payload);
-    const keys = initialKeys(&hex("8394c8f03e515708")).client;
+    const keys = initialKeys(&sample_dcid).client;
     keys.seal(&packet, header.len, 4, 2);
     try testing.expectEqualSlices(u8, &hex("c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11"), packet[0..32]);
     try testing.expectEqualSlices(u8, &hex("e221af44860018ab0856972e194cd934"), packet[1184..]);
@@ -1896,7 +1905,7 @@ test "RFC 9001 A.2: the client's Initial seals as in the sample" {
 
 test "RFC 9001 A.4: a Retry's tag proves it answers the Initial sent" {
     const retry_packet = hex("ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba");
-    try testing.expect(retryValid(&retry_packet, &hex("8394c8f03e515708")));
+    try testing.expect(retryValid(&retry_packet, &sample_dcid));
     try testing.expect(!retryValid(&retry_packet, &hex("8394c8f03e515709")));
 }
 
@@ -1907,10 +1916,7 @@ test "RFC 9000 A.3: a truncated packet number widens to the nearest in the space
 }
 
 test "RFC 8999 6: a Version Negotiation ends the dial only when it echoes the Initial" {
-    var entropy: [tls13.entropy_len + 8]u8 = undefined;
-    for (&entropy, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
-    entropy[0..8].* = hex("8394c8f03e515708");
-    var c = try Conn.begin(testing.allocator, &entropy, 0);
+    var c = try testBegin();
     defer c.deinit();
     var buf: [max_datagram]u8 = undefined;
     while (c.output(&buf, 0)) |_| {}
@@ -1918,10 +1924,10 @@ test "RFC 8999 6: a Version Negotiation ends the dial only when it echoes the In
     defer delivered.deinit(testing.allocator);
     var blind = hex("80000000000000" ++ "0a0a0a0a");
     try c.input(&blind, 1, &delivered);
-    var empty = hex("80000000000008" ++ "8394c8f03e515708");
+    var empty = hex("80000000000008") ++ sample_dcid;
     try c.input(&empty, 1, &delivered);
     try testing.expectEqual(null, c.ended);
-    var echoed = hex("80000000000008" ++ "8394c8f03e515708" ++ "0a0a0a0a");
+    var echoed = hex("80000000000008") ++ sample_dcid ++ hex("0a0a0a0a");
     try c.input(&echoed, 1, &delivered);
     try testing.expectEqual(End.failed, c.ended.?);
 }
@@ -1939,9 +1945,7 @@ test "RFC 9000 18.2: a preferred address's connection id follows both addresses"
 }
 
 test "a probe timeout backed off past the clock saturates" {
-    var entropy: [tls13.entropy_len + 8]u8 = undefined;
-    for (&entropy, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
-    var c = try Conn.begin(testing.allocator, &entropy, 0);
+    var c = try testBegin();
     defer c.deinit();
     var buf: [max_datagram]u8 = undefined;
     while (c.output(&buf, 0)) |_| {}
@@ -1970,11 +1974,9 @@ test "ranges merge what touches and keep the highest when full" {
 }
 
 test "the hello leaves as full Initials that open back to it" {
-    var entropy: [tls13.entropy_len + 8]u8 = undefined;
-    for (&entropy, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
-    var c = try Conn.begin(testing.allocator, &entropy, 0);
+    var c = try testBegin();
     defer c.deinit();
-    const keys = initialKeys(entropy[0..8]).client;
+    const keys = initialKeys(&sample_dcid).client;
     var got: [tls13.max_hello]u8 = undefined;
     var have: usize = 0;
     var buf: [max_datagram]u8 = undefined;
@@ -1997,10 +1999,7 @@ test "the hello leaves as full Initials that open back to it" {
 }
 
 test "RFC 9001 A.3: the server's Initial moves the handshake on and is acknowledged" {
-    var entropy: [tls13.entropy_len + 8]u8 = undefined;
-    for (&entropy, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
-    entropy[0..8].* = hex("8394c8f03e515708");
-    var c = try Conn.begin(testing.allocator, &entropy, 0);
+    var c = try testBegin();
     defer c.deinit();
     var buf: [max_datagram]u8 = undefined;
     while (c.output(&buf, 0)) |_| {}
@@ -2014,7 +2013,7 @@ test "RFC 9001 A.3: the server's Initial moves the handshake on and is acknowled
     var forged = [_]u8{ 0xc0, 0, 0, 0, 1, 0, 8 } ++ "evilevil".* ++ [_]u8{ 0, 0x40, 40 } ++ @as([40]u8, @splat(0x5a));
     try c.input(&forged, std.time.ns_per_ms, &delivered);
     try testing.expectEqual(null, c.server_scid);
-    try testing.expectEqualSlices(u8, &hex("8394c8f03e515708"), c.dcid.slice());
+    try testing.expectEqualSlices(u8, &sample_dcid, c.dcid.slice());
     try c.input(&packet, std.time.ns_per_ms, &delivered);
     try testing.expectEqual(null, c.next());
     try testing.expectEqual(.handshake, c.phase);
@@ -2026,9 +2025,7 @@ test "RFC 9001 A.3: the server's Initial moves the handshake on and is acknowled
 }
 
 test "RFC 9001 5.4.2: a coalesced PING pads for its header protection sample" {
-    var entropy: [tls13.entropy_len + 8]u8 = undefined;
-    for (&entropy, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
-    var c = try Conn.begin(testing.allocator, &entropy, 0);
+    var c = try testBegin();
     defer c.deinit();
     c.discard(.initial);
     const hs_tx: Keys = .of(&@as(Secret, @splat(1)));
@@ -2081,9 +2078,7 @@ test "RFC 9001 5.4.2: a coalesced PING pads for its header protection sample" {
 const test_wire = [_]u8{ 0xab, 0xcd, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0x80, 0, 0, 0 };
 
 fn testConfirmed() !Conn {
-    var entropy: [tls13.entropy_len + 8]u8 = undefined;
-    for (&entropy, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
-    var c = try Conn.begin(testing.allocator, &entropy, 0);
+    var c = try testBegin();
     c.discard(.initial);
     const app_rx: Keys = .of(&@as(Secret, @splat(4)));
     c.space(.application).tx = .of(&@as(Secret, @splat(3)));
