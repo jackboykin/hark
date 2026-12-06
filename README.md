@@ -26,7 +26,7 @@ hark check --config /etc/hark/hark.toml    # check that a config is valid
 
 ## Building
 
-Requires Zig 0.17 and Linux 6.1+. `nix develop` gives Zig 0.17 and the Go the live harness runs on.
+Requires Zig 0.17 and Linux 4.12+. `nix develop` gives Zig 0.17 and the Go the live harness runs on.
 
 ```console
 zig build -Doptimize=ReleaseSafe
