@@ -770,21 +770,30 @@ pub const Conn = struct {
     }
 
     fn consume(c: *Conn, st: *Stream) void {
-        c.rx_consumed += st.top;
+        c.credit(st.top);
         if (st.buf.len != 0) {
             c.gpa.free(st.buf);
             st.buf = &.{};
         }
+        c.release(st);
+    }
+
+    fn credit(c: *Conn, n: u64) void {
+        c.rx_consumed += n;
         if (c.rx_max - c.rx_consumed < connection_window / 2) {
             c.rx_max = c.rx_consumed + connection_window;
             c.max_data = .due;
         }
+    }
+
+    fn release(c: *Conn, st: *Stream) void {
         c.reap(st);
         c.compact();
     }
 
+    /// RFC 9000 §4.5: a stream holds connection flow control until its final size is known.
     fn reap(c: *Conn, st: *Stream) void {
-        if (!st.done or st.send != .none or st.stop != .none or st.reset != .none) return;
+        if (!st.done or st.final == null or st.send != .none or st.stop != .none or st.reset != .none) return;
         c.streams.items[@intCast(st.n - c.streams_from)] = null;
         c.freeStream(st);
     }
@@ -1024,7 +1033,7 @@ pub const Conn = struct {
                 if (final < st.top) return error.FinalSizeError;
                 try c.received(st, final);
                 st.final = final;
-                if (st.done) return;
+                if (st.done) return c.release(st);
                 st.done = true;
                 try c.emit(.{ .refused = id });
                 c.abandonSend(st);
@@ -1110,8 +1119,9 @@ pub const Conn = struct {
         if (top > stream_window) return error.FlowControlError;
         if (top <= st.top) return;
         c.rx_data += top - st.top;
-        st.top = top;
         if (c.rx_data > c.rx_max) return error.FlowControlError;
+        if (st.done) c.credit(top - st.top);
+        st.top = top;
     }
 
     fn streamData(c: *Conn, id: u64, off: u64, data: []u8, fin: bool, delivered: *std.ArrayList([]u8)) Error!void {
@@ -1122,7 +1132,7 @@ pub const Conn = struct {
         } else if (fin and end_at < st.top) return error.FinalSizeError;
         try c.received(st, end_at);
         if (fin) st.final = end_at;
-        if (st.done) return;
+        if (st.done) return c.release(st);
         if (off == 0 and fin and st.buf.len == 0) return c.deliver(st, data);
         if (st.buf.len == 0) {
             const size: usize = if (off == 0 and data.len >= 2) 2 + @as(usize, mem.readInt(u16, data[0..2], .big)) else stream_window;
@@ -2062,7 +2072,7 @@ test "RFC 9001 5.4.2: a coalesced PING pads for its header protection sample" {
     try testing.expectEqual(0x02, app_plain[0]);
 }
 
-test "a cancelled stream is reaped when its stop and reset are acknowledged together" {
+test "a cancelled stream ends once its stop and reset are acknowledged and its crossing reply counted" {
     var entropy: [tls13.entropy_len + 8]u8 = undefined;
     for (&entropy, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
     var c = try Conn.begin(testing.allocator, &entropy, 0);
@@ -2088,10 +2098,13 @@ test "a cancelled stream is reaped when its stop and reset are acknowledged toge
 
     var delivered: std.ArrayList([]u8) = .empty;
     defer delivered.deinit(testing.allocator);
-    var ack_pkt: [2 + 5 + Aead.tag_length]u8 = .{ 0x40, 0, 0x02, 1, 0, 0, 1 } ++ @as([Aead.tag_length]u8, @splat(0));
-    app_rx.seal(&ack_pkt, 2, 1, 0);
-    try c.input(&ack_pkt, 2, &delivered);
+    const reply = [_]u8{ 0x0b, 0, 0x40, 100 } ++ @as([100]u8, @splat(0));
+    var pkt: [2 + 5 + reply.len + Aead.tag_length]u8 = .{ 0x40, 0, 0x02, 1, 0, 0, 1 } ++ reply ++ @as([Aead.tag_length]u8, @splat(0));
+    app_rx.seal(&pkt, 2, 1, 0);
+    try c.input(&pkt, 2, &delivered);
 
     try testing.expectEqual(1, c.streams_from);
     try testing.expectEqual(0, c.streams.items.len);
+    try testing.expectEqual(100, c.rx_data);
+    try testing.expectEqual(100, c.rx_consumed);
 }
