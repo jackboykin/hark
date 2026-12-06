@@ -1493,14 +1493,14 @@ pub const Conn = struct {
         if (!flying) {
             if (c.handshake_acked or c.phase == .confirmed) return null;
             const level: Level = if (c.spaces[@backingInt(Level.handshake)].tx != null) .handshake else .initial;
-            return .{ .at = now + c.pto(.initial) * backoff, .level = level };
+            return .{ .at = now +| c.pto(.initial) *| backoff, .level = level };
         }
         var best: ?Timer = null;
         for ([_]Level{ .initial, .handshake, .application }) |l| {
             const s = &c.spaces[@backingInt(l)];
             if (!s.eliciting()) continue;
             if (l == .application and c.phase != .confirmed) break;
-            const at = s.last_eliciting_ns.? + c.pto(l) * backoff;
+            const at = s.last_eliciting_ns.? +| c.pto(l) *| backoff;
             if (best == null or at < best.?.at) best = .{ .at = at, .level = l };
         }
         return best;
@@ -1920,6 +1920,18 @@ test "RFC 9000 18.2: a preferred address's connection id follows both addresses"
     const p = try Params.read(&params);
     try testing.expect(p.preferred.?.cid.eql("next cid"));
     try testing.expectEqualStrings(token, &p.preferred.?.token);
+}
+
+test "a probe timeout backed off past the clock saturates" {
+    var entropy: [tls13.entropy_len + 8]u8 = undefined;
+    for (&entropy, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
+    var c = try Conn.begin(testing.allocator, &entropy, 0);
+    defer c.deinit();
+    var buf: [max_datagram]u8 = undefined;
+    while (c.output(&buf, 0)) |_| {}
+    c.smoothed_rtt = 30 * std.time.ns_per_s;
+    c.pto_count = std.math.maxInt(u5);
+    try testing.expectEqual(c.idleAt(), c.due(0).?);
 }
 
 test "ranges merge what touches and keep the highest when full" {
