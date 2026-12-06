@@ -423,11 +423,6 @@ fn Ranges(comptime cap: usize) type {
             r.lo[first] = lo;
             r.hi[first] = hi;
         }
-
-        fn covers(r: *const Self, end: u64) bool {
-            if (end == 0) return true;
-            return r.n == 1 and r.lo[0] == 0 and r.hi[0] + 1 >= end;
-        }
     };
 }
 
@@ -552,8 +547,9 @@ const Stream = struct {
     credit: u64,
     top: u64 = 0,
     final: ?u64 = null,
-    got: Ranges(16) = .{},
     buf: []u8 = &.{},
+    seen: []u8 = &.{},
+    have: usize = 0,
     done: bool = false,
     stop: Owed = .none,
     reset: Owed = .none,
@@ -771,10 +767,7 @@ pub const Conn = struct {
 
     fn consume(c: *Conn, st: *Stream) void {
         c.credit(st.top);
-        if (st.buf.len != 0) {
-            c.gpa.free(st.buf);
-            st.buf = &.{};
-        }
+        c.unbuffer(st);
         c.release(st);
     }
 
@@ -806,8 +799,15 @@ pub const Conn = struct {
         c.streams_from += gone;
     }
 
+    fn unbuffer(c: *Conn, st: *Stream) void {
+        c.gpa.free(st.buf);
+        c.gpa.free(st.seen);
+        st.buf = &.{};
+        st.seen = &.{};
+    }
+
     fn freeStream(c: *Conn, st: *Stream) void {
-        if (st.buf.len != 0) c.gpa.free(st.buf);
+        c.unbuffer(st);
         c.gpa.destroy(st);
     }
 
@@ -1136,15 +1136,22 @@ pub const Conn = struct {
         if (off == 0 and fin and st.buf.len == 0) return c.deliver(st, data);
         if (st.buf.len == 0) {
             const size: usize = if (off == 0 and data.len >= 2) 2 + @as(usize, mem.readInt(u16, data[0..2], .big)) else stream_window;
+            const seen = try c.gpa.alloc(u8, (size + 7) / 8);
+            errdefer c.gpa.free(seen);
             st.buf = try c.gpa.alloc(u8, size);
+            @memset(seen, 0);
+            st.seen = seen;
         }
         if (end_at > st.buf.len) return error.DoqProtocolError;
-        if (data.len > 0) {
-            @memcpy(st.buf[@intCast(off)..][0..data.len], data);
-            st.got.add(off, end_at - 1);
+        const lo: usize = @intCast(off);
+        @memcpy(st.buf[lo..][0..data.len], data);
+        for (lo..lo + data.len) |i| {
+            const bit = @as(u8, 1) << @truncate(i);
+            st.have += @intFromBool(st.seen[i / 8] & bit == 0);
+            st.seen[i / 8] |= bit;
         }
         const f = st.final orelse return;
-        if (!st.got.covers(f)) return;
+        if (st.have != f) return;
         try delivered.append(c.gpa, st.buf);
         const whole = st.buf[0..@intCast(f)];
         st.buf = &.{};
@@ -2072,15 +2079,15 @@ test "RFC 9001 5.4.2: a coalesced PING pads for its header protection sample" {
     try testing.expectEqual(0x02, app_plain[0]);
 }
 
-test "a cancelled stream ends once its stop and reset are acknowledged and its crossing reply counted" {
+const test_wire = [_]u8{ 0xab, 0xcd, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0x80, 0, 0, 0 };
+
+fn testConfirmed() !Conn {
     var entropy: [tls13.entropy_len + 8]u8 = undefined;
     for (&entropy, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
     var c = try Conn.begin(testing.allocator, &entropy, 0);
-    defer c.deinit();
     c.discard(.initial);
-    const app_tx: Keys = .of(&@as(Secret, @splat(3)));
     const app_rx: Keys = .of(&@as(Secret, @splat(4)));
-    c.space(.application).tx = app_tx;
+    c.space(.application).tx = .of(&@as(Secret, @splat(3)));
     c.space(.application).rx = app_rx;
     c.next_rx = app_rx.updated();
     c.phase = .confirmed;
@@ -2088,9 +2095,13 @@ test "a cancelled stream ends once its stop and reset are acknowledged and its c
     c.peer.max_data = 4096;
     c.peer.stream_data = 4096;
     tls13.Handshake.destroy(&c.hs, c.gpa);
+    return c;
+}
 
-    const wire = [_]u8{ 0xab, 0xcd, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0x80, 0, 0, 0 };
-    const id = (try c.query(&wire)).id;
+test "a cancelled stream ends once its stop and reset are acknowledged and its crossing reply counted" {
+    var c = try testConfirmed();
+    defer c.deinit();
+    const id = (try c.query(&test_wire)).id;
     var buf: [max_datagram]u8 = undefined;
     try testing.expect(c.output(&buf, 0) != null);
     c.cancel(id);
@@ -2100,11 +2111,47 @@ test "a cancelled stream ends once its stop and reset are acknowledged and its c
     defer delivered.deinit(testing.allocator);
     const reply = [_]u8{ 0x0b, 0, 0x40, 100 } ++ @as([100]u8, @splat(0));
     var pkt: [2 + 5 + reply.len + Aead.tag_length]u8 = .{ 0x40, 0, 0x02, 1, 0, 0, 1 } ++ reply ++ @as([Aead.tag_length]u8, @splat(0));
-    app_rx.seal(&pkt, 2, 1, 0);
+    c.space(.application).rx.?.seal(&pkt, 2, 1, 0);
     try c.input(&pkt, 2, &delivered);
 
     try testing.expectEqual(1, c.streams_from);
     try testing.expectEqual(0, c.streams.items.len);
     try testing.expectEqual(100, c.rx_data);
     try testing.expectEqual(100, c.rx_consumed);
+}
+
+test "a reply arriving a byte at a time in any order is delivered whole" {
+    var c = try testConfirmed();
+    defer c.deinit();
+    const id = (try c.query(&test_wire)).id;
+    var buf: [max_datagram]u8 = undefined;
+    try testing.expect(c.output(&buf, 0) != null);
+
+    var reply: [40]u8 = @splat(0);
+    mem.writeInt(u16, reply[0..2], reply.len - 2, .big);
+    var pkt: [2 + reply.len * 6 + Aead.tag_length]u8 = .{ 0x40, 0 } ++ @as([reply.len * 6 + Aead.tag_length]u8, @splat(0));
+    var w: Writer = .{ .buf = pkt[2 .. pkt.len - Aead.tag_length] };
+    for ([_]usize{ 1, 0 }) |parity| {
+        var off: usize = reply.len;
+        while (off > 0) {
+            off -= 1;
+            if (off % 2 != parity) continue;
+            w.byte(if (off == reply.len - 1) 0x0f else 0x0e);
+            w.varint(id);
+            w.varint(off);
+            w.varint(1);
+            w.byte(reply[off]);
+        }
+    }
+    c.space(.application).rx.?.seal(&pkt, 2, 1, 0);
+    var delivered: std.ArrayList([]u8) = .empty;
+    defer {
+        for (delivered.items) |b| testing.allocator.free(b);
+        delivered.deinit(testing.allocator);
+    }
+    try c.input(&pkt, 1, &delivered);
+    try testing.expectEqual(null, c.ended);
+    const ev = c.next().?;
+    try testing.expectEqual(id, ev.reply.id);
+    try testing.expectEqualSlices(u8, reply[2..], ev.reply.bytes);
 }
