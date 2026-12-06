@@ -1,0 +1,50 @@
+; hark: root-hints = 127.0.10.1
+; hark: qname-minimisation = no
+
+SCENARIO_BEGIN BADCOOKIE is asked again over a stream with the cookie it gave
+
+; The server refuses the fresh client cookie with BADCOOKIE and its own
+; cookie, which hark keeps though the RCODE is an error (RFC 7873 §5.3).
+; The retry goes over TCP, which a server takes in place of a cookie, and
+; carries the pair; only a query carrying it is answered there.
+
+RANGE_BEGIN 0 100
+  ADDRESS 127.0.10.1
+  ENTRY_BEGIN
+    MATCH opcode qname qtype UDP
+    ADJUST copy_id copy_query cookie
+    REPLY QR BADCOOKIE
+    SECTION QUESTION
+      a.example.com. IN A
+  ENTRY_END
+  ENTRY_BEGIN
+    MATCH opcode qname qtype TCP cookie
+    ADJUST copy_id copy_query cookie
+    REPLY QR AA NOERROR
+    SECTION QUESTION
+      a.example.com. IN A
+    SECTION ANSWER
+      a.example.com. 3600 IN A 192.0.2.1
+  ENTRY_END
+RANGE_END
+
+STEP 1 QUERY
+ENTRY_BEGIN
+  REPLY RD
+  SECTION QUESTION
+    a.example.com. IN A
+ENTRY_END
+
+STEP 2 CHECK_ANSWER
+ENTRY_BEGIN
+  MATCH rcode answer question
+  REPLY QR RD RA NOERROR
+  SECTION QUESTION
+    a.example.com. IN A
+  SECTION ANSWER
+    a.example.com. 3600 IN A 192.0.2.1
+ENTRY_END
+
+STEP 3 CHECK_MAX_QUERIES 2
+
+SCENARIO_END

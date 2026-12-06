@@ -1,0 +1,51 @@
+; hark: root-hints = 127.0.10.1
+; hark: qname-minimisation = no
+
+SCENARIO_BEGIN an echo of another client cookie earns the plain stream retry
+
+; The datagram reply matches its question but echoes a client cookie hark
+; never sent: a forgery (RFC 7873 §5.3). Its answer is never read, and the
+; same server is asked again over TCP, where a forger cannot follow.
+
+RANGE_BEGIN 0 100
+  ADDRESS 127.0.10.1
+  ENTRY_BEGIN
+    MATCH opcode qname qtype UDP
+    ADJUST copy_id copy_query cookie_forged
+    REPLY QR AA NOERROR
+    SECTION QUESTION
+      a.example.com. IN A
+    SECTION ANSWER
+      a.example.com. 3600 IN A 192.0.2.66
+  ENTRY_END
+  ENTRY_BEGIN
+    MATCH opcode qname qtype TCP
+    ADJUST copy_id copy_query cookie
+    REPLY QR AA NOERROR
+    SECTION QUESTION
+      a.example.com. IN A
+    SECTION ANSWER
+      a.example.com. 3600 IN A 192.0.2.1
+  ENTRY_END
+RANGE_END
+
+STEP 1 QUERY
+ENTRY_BEGIN
+  REPLY RD
+  SECTION QUESTION
+    a.example.com. IN A
+ENTRY_END
+
+STEP 2 CHECK_ANSWER
+ENTRY_BEGIN
+  MATCH rcode answer question
+  REPLY QR RD RA NOERROR
+  SECTION QUESTION
+    a.example.com. IN A
+  SECTION ANSWER
+    a.example.com. 3600 IN A 192.0.2.1
+ENTRY_END
+
+STEP 3 CHECK_MAX_QUERIES 2
+
+SCENARIO_END

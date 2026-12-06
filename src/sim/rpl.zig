@@ -31,9 +31,10 @@ const Match = packed struct {
     rcode: bool = false,
     ttl: bool = false,
     order: bool = false,
+    cookie: bool = false,
 
     pub fn isEmpty(m: Match) bool {
-        return @as(u16, @bitCast(m)) == 0;
+        return @as(@Int(.unsigned, @bitSizeOf(Match)), @bitCast(m)) == 0;
     }
 };
 
@@ -69,6 +70,8 @@ pub const Entry = struct {
     drop: bool = false,
     bounce: bool = false,
     echo: enum { copy, upper, none } = .copy,
+    cookie: enum { none, echo, forged } = .none,
+    badcookie: bool = false,
     unsigned: bool = false,
     sign_as: ?dns.Name = null,
     wildcard: ?dns.Name = null,
@@ -369,6 +372,10 @@ const Parser = struct {
                         e.echo = .none;
                     } else if (eqlIgnoreCase(t, "unsigned")) {
                         e.unsigned = true;
+                    } else if (eqlIgnoreCase(t, "cookie")) {
+                        e.cookie = .echo;
+                    } else if (eqlIgnoreCase(t, "cookie_forged")) {
+                        e.cookie = .forged;
                     } else if (!eqlIgnoreCase(t, "copy_id") and !eqlIgnoreCase(t, "copy_query")) {
                         return p.fail("unknown ADJUST flag");
                     }
@@ -426,6 +433,8 @@ const Parser = struct {
             e.do_bit = true;
         } else if (eqlIgnoreCase(t, "EDNS")) {
             e.edns = true;
+        } else if (eqlIgnoreCase(t, "BADCOOKIE")) {
+            e.badcookie = true;
         } else if (rcodeFromText(t)) |rc| {
             e.flags.rcode = rc;
         } else return p.fail("unknown REPLY token");

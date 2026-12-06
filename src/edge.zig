@@ -30,6 +30,7 @@ const graph = @import("graph.zig");
 const model = @import("model.zig");
 const Sessions = @import("sessions.zig");
 const stream = @import("stream.zig");
+const cookie = @import("cookie.zig");
 
 const CellId = model.CellId;
 const Completion = graph.Completion;
@@ -126,7 +127,7 @@ fn quoteErased(ctx: *anyopaque, server: na.AddressKey, need: graph.Need) graph.Q
     return @as(*Edge, @ptrCast(@alignCast(ctx))).sessions.?.quote(server, need);
 }
 
-fn sendErased(ctx: *anyopaque, ex: Exchange) graph.Error!graph.Exposure {
+fn sendErased(ctx: *anyopaque, ex: Exchange) graph.Error!graph.Left {
     return @as(*Edge, @ptrCast(@alignCast(ctx))).send(ex);
 }
 
@@ -152,23 +153,34 @@ pub fn ctl(e: *Edge, op: u32, fd: posix.fd_t, events: u32, data: u64) !void {
     if (linux.errno(linux.epoll_ctl(e.epfd, op, fd, &ev)) != .SUCCESS) return error.EpollCtlFailed;
 }
 
-fn send(e: *Edge, ex: Exchange) !graph.Exposure {
-    if (e.sessions) |s| if (try s.carry(ex)) return .encrypted;
+fn send(e: *Edge, ex: Exchange) !graph.Left {
+    return e.leave(ex) catch |err| switch (err) {
+        error.Rehomed => {
+            try e.reserve();
+            e.push(.{ .exchange = .{ .id = ex.id, .completion = .rehomed } });
+            return .{ .exposure = .none };
+        },
+        else => |other| return other,
+    };
+}
+
+fn leave(e: *Edge, ex: Exchange) !graph.Left {
+    if (e.sessions) |s| if (try s.carry(ex)) |from| return .{ .exposure = .encrypted, .from = from };
     try e.reserve();
-    var flight = e.open(ex) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
+    var flight, const from = e.open(ex) catch |err| switch (err) {
+        error.OutOfMemory, error.Rehomed => |kept| return kept,
         else => {
             e.push(.{ .exchange = .{ .id = ex.id, .completion = .unsent } });
-            return .none;
+            return .{ .exposure = .none };
         },
     };
     errdefer e.close(flight);
     flight.seq = try e.schedule(ex.deadline_ns, .{ .timeout = ex.id });
     try e.flights.put(e.gpa, ex.id, flight);
-    return .cleartext;
+    return .{ .exposure = .cleartext, .from = from };
 }
 
-fn open(e: *Edge, ex: Exchange) !Flight {
+fn open(e: *Edge, ex: Exchange) !struct { Flight, ?na.AddressKey } {
     try e.timers.ensureUnusedCapacity(e.gpa, 1);
     try e.flights.ensureUnusedCapacity(e.gpa, 1);
     const flags = posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC;
@@ -178,9 +190,10 @@ fn open(e: *Edge, ex: Exchange) !Flight {
         const fd = rested orelse try sys.socket(sys.afU32(ex.server), posix.SOCK.DGRAM | flags, 0);
         errdefer sys.close(fd);
         try sys.connectTo(fd, &ex.server);
+        const from = try leaves(fd, ex.from);
         _ = try sys.sendto(fd, ex.wire, 0, null, 0);
         try e.ctl(if (rested == null) linux.EPOLL.CTL_ADD else linux.EPOLL.CTL_MOD, fd, linux.EPOLL.IN, ex.id);
-        return .{ .fd = fd, .seq = 0, .over = .{ .datagram = family } };
+        return .{ .{ .fd = fd, .seq = 0, .over = .{ .datagram = family } }, from };
     }
     const fd = try sys.socket(sys.afU32(ex.server), posix.SOCK.STREAM | flags, 0);
     errdefer sys.close(fd);
@@ -195,8 +208,18 @@ fn open(e: *Edge, ex: Exchange) !Flight {
         error.WouldBlock => {},
         else => return err,
     };
+    const from = try leaves(fd, ex.from);
     try e.ctl(linux.EPOLL.CTL_ADD, fd, linux.EPOLL.OUT, ex.id);
-    return .{ .fd = fd, .seq = 0, .over = .{ .stream = t } };
+    return .{ .{ .fd = fd, .seq = 0, .over = .{ .stream = t } }, from };
+}
+
+/// Where a connected socket leaves from, when the exchange cares.
+fn leaves(fd: posix.fd_t, from: cookie.From) !?na.AddressKey {
+    switch (from) {
+        .any => return null,
+        .learn => return try sys.localOf(fd),
+        .only => |at| return if ((try sys.localOf(fd)).eql(at)) at else error.Rehomed,
+    }
 }
 
 fn close(e: *Edge, f: Flight) void {
@@ -486,4 +509,20 @@ test "a stream reply holds what has arrived" {
     const heard = ((try e.next(std.math.maxInt(i64))) orelse return error.TestUnexpectedResult).exchange;
     try std.testing.expect(heard.id == 1 and heard.completion.reply.stream);
     try std.testing.expectEqualStrings("reply", heard.completion.reply.bytes);
+}
+
+test "a pair leaves only from the address it was learned at, which a fresh cookie's reply names" {
+    var e = try Edge.init(std.testing.allocator);
+    defer e.deinit();
+    const peer = try Peer.init();
+    defer sys.close(peer.fd);
+    const here: na.AddressKey = .ip4(.{ 127, 0, 0, 1 }, 0);
+
+    const left = try e.send(.{ .id = 1, .server = peer.addr, .need = .datagram, .wire = "ask", .deadline_ns = std.math.maxInt(i64), .from = .learn });
+    try std.testing.expect(left.from.?.eql(here));
+
+    _ = try e.send(.{ .id = 2, .server = peer.addr, .need = .datagram, .wire = "ask", .deadline_ns = std.math.maxInt(i64), .from = .{ .only = .ip4(.{ 127, 0, 0, 2 }, 0) } });
+    const moved = ((try e.next(std.math.maxInt(i64))) orelse return error.TestUnexpectedResult).exchange;
+    try std.testing.expect(moved.id == 2 and moved.completion == .rehomed);
+    try std.testing.expect(e.flights.get(2) == null);
 }

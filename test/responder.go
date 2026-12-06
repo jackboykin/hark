@@ -2,7 +2,9 @@ package harness
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -262,7 +264,43 @@ func (r *responder) reply(addr netip.Addr, q *dns.Msg, tcp bool) *dns.Msg {
 		m.Question = []dns.RR{c}
 	}
 	m.Answer, m.Ns, m.Extra = e.answer, e.authority, e.extra
+	if e.badcookie {
+		m.Rcode = dns.RcodeBadCookie
+	}
+	if client := clientCookie(q); client != nil && e.cookie != "none" {
+		echo := slices.Clone(client)
+		if e.cookie == "forged" {
+			echo[0] ^= 1
+		}
+		m.Pseudo = append(m.Pseudo, &dns.COOKIE{Cookie: hex.EncodeToString(append(echo, serverCookie(addr, client)...))})
+	}
 	return m
+}
+
+func clientCookie(q *dns.Msg) []byte {
+	for _, o := range q.Pseudo {
+		if c, ok := o.(*dns.COOKIE); ok {
+			if b, err := hex.DecodeString(c.Cookie); err == nil && len(b) >= 8 {
+				return b[:8]
+			}
+		}
+	}
+	return nil
+}
+
+func serverCookie(addr netip.Addr, client []byte) []byte {
+	h := sha256.Sum256(append(addr.AsSlice(), client...))
+	return h[:16]
+}
+
+func paired(addr netip.Addr, q *dns.Msg) bool {
+	for _, o := range q.Pseudo {
+		if c, ok := o.(*dns.COOKIE); ok {
+			b, err := hex.DecodeString(c.Cookie)
+			return err == nil && len(b) >= 16 && string(b[8:]) == string(serverCookie(addr, b[:8]))
+		}
+	}
+	return false
 }
 
 func truncate(q, m *dns.Msg) []byte {
@@ -287,7 +325,7 @@ func (r *responder) find(addr netip.Addr, q *dns.Msg, tcp bool) *entry {
 			continue
 		}
 		for _, e := range rg.entries {
-			if e.answers(q, tcp) {
+			if e.answers(q, tcp) && (!e.match["cookie"] || paired(addr, q)) {
 				return e
 			}
 		}

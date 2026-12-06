@@ -635,6 +635,8 @@ pub fn typeBitmapContains(bitmap: []const u8, rtype: RType) bool {
     return false;
 }
 
+pub const edns_opt_cookie: u16 = 10;
+
 pub const edns_opt_tcp_keepalive: u16 = 11;
 
 const edns_opt_padding: u16 = 12;
@@ -1360,6 +1362,14 @@ pub fn pad(out: []u8, msg: []const u8, block: usize) Error![]u8 {
     @memset(out[end + 4 ..][0..n], 0);
     @memcpy(out[end + 4 + n .. grown], msg[end..]);
     return out[0..grown];
+}
+
+/// RFC 6891 §6.1.3: the header's RCODE below the OPT's extended bits.
+pub fn rcodeOf(msg: []const u8) Error!u12 {
+    const opt = try findOpt(msg);
+    const low: u12 = @backingInt(Header.parse(msg[0..header_len]).flags.rcode);
+    const o = opt orelse return low;
+    return @as(u12, msg[o.rdlength_at - 4]) << 4 | low;
 }
 
 pub fn option(msg: []const u8, code: u16) Error!?[]const u8 {

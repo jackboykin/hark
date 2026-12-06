@@ -23,6 +23,7 @@ const delegation = @import("delegation.zig");
 const rrsig = @import("rrsig.zig");
 const dnssec = @import("dnssec.zig");
 const ns_rtt = @import("ns_rtt.zig");
+const cookie = @import("cookie.zig");
 const trust = @import("trust.zig");
 const denial = @import("denial.zig");
 const keyed = @import("keyed.zig");
@@ -60,6 +61,7 @@ pub const Exchange = struct {
     /// Held by the cell until the exchange completes.
     wire: []const u8,
     deadline_ns: i64,
+    from: cookie.From = .any,
 };
 
 pub const Exposure = enum(u2) {
@@ -70,6 +72,12 @@ pub const Exposure = enum(u2) {
     pub fn max(a: Exposure, b: Exposure) Exposure {
         return if (@backingInt(a) >= @backingInt(b)) a else b;
     }
+};
+
+pub const Left = struct {
+    exposure: Exposure,
+    /// The host's address the exchange left from, when it asked to learn that.
+    from: ?na.AddressKey = null,
 };
 
 pub const Quote = struct {
@@ -90,6 +98,8 @@ pub const Completion = union(enum) {
     timeout,
     unsent,
     moved,
+    /// Its pair is bound to an address it would not leave from: unsent.
+    rehomed,
     unheld,
     /// The cell's generation, since ids recycle.
     wake: u32,
@@ -104,12 +114,12 @@ pub const Edge = struct {
     now_ns: *const i64,
     wall_sec: *const i64,
     rng: std.Random,
-    sendFn: *const fn (*anyopaque, Exchange) Error!Exposure,
+    sendFn: *const fn (*anyopaque, Exchange) Error!Left,
     wakeFn: *const fn (*anyopaque, CellId, u32, i64) Error!void,
     quoteFn: ?*const fn (*anyopaque, na.AddressKey, Need) Quote = null,
     chaos: ?*chaos.Chaos = null,
 
-    pub fn send(e: Edge, ex: Exchange) Error!Exposure {
+    pub fn send(e: Edge, ex: Exchange) Error!Left {
         return e.sendFn(e.ctx, ex);
     }
 
@@ -185,6 +195,13 @@ pub const Stats = struct {
         } = .{},
     } = .{},
     trust: struct { secure: u64 = 0, insecure: u64 = 0, bogus: u64 = 0 } = .{},
+    cookies: struct {
+        learned: u64 = 0,
+        quieted: u64 = 0,
+        forged: u64 = 0,
+        badcookie: u64 = 0,
+        rehomed: u64 = 0,
+    } = .{},
 };
 
 const refresh_jitter_ns = std.time.ns_per_s;
@@ -196,6 +213,8 @@ const ExchangeScratch = struct {
     server: na.Address,
     need: Need,
     case: Case,
+    cookie: cookie.Sent,
+    left: ?na.AddressKey = null,
     sent_ns: i64,
     /// The payer's deadline came before the wait the server is owed, so a
     /// timeout says nothing about the server or its zone.
@@ -357,6 +376,7 @@ pub const Graph = struct {
     /// Answer cells not yet settled: `answered` keeps room for each.
     answering: u32 = 0,
     rtt: *ns_rtt.Table,
+    cookies: *cookie.Jar,
     schedule: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
     runs: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
     /// Hops recall read from the denial index.
@@ -367,7 +387,11 @@ pub const Graph = struct {
 
     pub fn init(gpa: Allocator, work: Allocator, cfg: Config, edge: Edge) !Graph {
         const rtt = try ns_rtt.Table.create(gpa);
-        var g: Graph = .{ .gpa = gpa, .work = work, .cfg = cfg, .edge = edge, .scratch = .init(gpa), .rtt = rtt, .store = if (cfg.facts) |f| .init(f.allocator, cfg.store_bytes, f.share) else .init(gpa, cfg.store_bytes, null) };
+        const cookies = cookie.Jar.create(gpa) catch |err| {
+            gpa.destroy(rtt);
+            return err;
+        };
+        var g: Graph = .{ .gpa = gpa, .work = work, .cfg = cfg, .edge = edge, .scratch = .init(gpa), .rtt = rtt, .cookies = cookies, .store = if (cfg.facts) |f| .init(f.allocator, cfg.store_bytes, f.share) else .init(gpa, cfg.store_bytes, null) };
         errdefer g.deinit();
         g.scratch = try .withFloor(gpa, Arena.scratch_floor);
         g.store.on_evict = evicted;
@@ -396,6 +420,7 @@ pub const Graph = struct {
         g.index.deinit(g.gpa);
         g.answered.deinit(g.gpa);
         g.gpa.destroy(g.rtt);
+        g.gpa.destroy(g.cookies);
         g.failed.deinit(g.gpa);
         g.denial.deinit(g.store.gpa, &g.store);
         g.verify_memo.deinit(g.gpa);
@@ -661,6 +686,11 @@ pub const Graph = struct {
             .timeout => .timeout,
             .unsent => .unsent,
             .moved => .moved,
+            .rehomed => {
+                cookie.rehomed(g.cookies, .fromAddress(sc.server), sc.cookie);
+                g.stats.cookies.rehomed += 1;
+                return .moved;
+            },
             .reply => |heard| blk: {
                 const m = dns.parseHead(g.scratch.allocator(), heard.bytes) catch |err| switch (err) {
                     error.OutOfMemory => |e| return e,
@@ -668,6 +698,16 @@ pub const Graph = struct {
                 };
                 if (m.header.id != sc.id) break :blk .mismatch;
                 dns.validateResponse(m, sc.sent, sc.qtype, sc.case == .random) catch break :blk .mismatch;
+                switch (cookie.judge(g.cookies, .fromAddress(sc.server), sc.cookie, heard.bytes, heard.stream, sc.left, g.nowMs()) catch break :blk .malformed) {
+                    .kept => {},
+                    .learned => g.stats.cookies.learned += 1,
+                    .quieted => g.stats.cookies.quieted += 1,
+                    .forged => {
+                        g.stats.cookies.forged += 1;
+                        break :blk .mismatch;
+                    },
+                }
+                if (cookie.isBadCookie(heard.bytes)) g.stats.cookies.badcookie += 1;
                 // After the match, so a forger gains nothing over a mismatch.
                 if (!heard.stream and heard.bytes.len > dns.edns_udp_payload) break :blk .oversized;
                 break :blk .{ .reply = .{ .wire = try c.arena.allocator().dupe(u8, heard.bytes), .rtt_ns = g.now() - sc.sent_ns - heard.queued_ns, .stream = heard.stream } };
@@ -1453,7 +1493,8 @@ pub const Graph = struct {
         const rng = g.edge.rng;
         const qid = rng.int(u16);
         const arena = g.cell(id).arena.allocator();
-        const query = try dns.buildQuery(arena, qid, qname, qtype, g.cfg.trust_anchors != null, if (case == .random) rng else null, null);
+        const offer = cookie.offer(g.cookies, server, g.nowMs(), rng);
+        const query = try dns.buildQuery(arena, qid, qname, qtype, g.cfg.trust_anchors != null, if (case == .random) rng else null, offer.option());
         const sc = try arena.create(ExchangeScratch);
         const outcome = try arena.create(Value);
         const est = g.rtt.get(server);
@@ -1465,22 +1506,24 @@ pub const Graph = struct {
         const owed_at = g.now() + patience * state.timeout(false, rounds) * std.time.ns_per_ms;
         const timeout_at = g.now() + patience * state.timeout(uncapped, rounds) * std.time.ns_per_ms;
         const deadline_ns = @min(budget.deadline_ns, timeout_at);
-        sc.* = .{ .id = qid, .sent = query.spelled, .qtype = qtype, .server = addr, .need = need, .case = case, .sent_ns = g.now(), .cut_short = budget.deadline_ns <= owed_at, .outcome = outcome };
+        sc.* = .{ .id = qid, .sent = query.spelled, .qtype = qtype, .server = addr, .need = need, .case = case, .cookie = offer.sent, .sent_ns = g.now(), .cut_short = budget.deadline_ns <= owed_at, .outcome = outcome };
         g.cell(id).scratch = .{ .exchange = sc };
-        const exposure = try g.edge.send(.{
+        const left = try g.edge.send(.{
             .id = id,
             .server = addr,
             .need = need,
             .wire = query.wire,
             .deadline_ns = deadline_ns,
+            .from = offer.from,
         });
+        sc.left = left.from;
         // Counted only once sent, so a refusal above leaves nothing in flight.
         budget.queries += 1;
         g.cell(id).holds += 1;
         g.flights += 1;
         if (est) |s| s.sent(@divTrunc(deadline_ns, std.time.ns_per_ms) + 1);
         if (need == .datagram) g.stats.resolver.exchanges.datagram += 1 else g.stats.resolver.exchanges.stream += 1;
-        return .{ .id = id, .est = state, .rounds = rounds, .exposure = exposure };
+        return .{ .id = id, .est = state, .rounds = rounds, .exposure = left.exposure };
     }
 };
 
@@ -1497,8 +1540,8 @@ pub const Quiet = struct {
         return .init(gpa, work, cfg, .{ .ctx = q, .now_ns = &q.now, .wall_sec = &q.wall, .rng = q.prng.random(), .sendFn = send, .wakeFn = wake });
     }
 
-    fn send(_: *anyopaque, _: Exchange) Error!Exposure {
-        return .none;
+    fn send(_: *anyopaque, _: Exchange) Error!Left {
+        return .{ .exposure = .none };
     }
     fn wake(_: *anyopaque, _: CellId, _: u32, _: i64) Error!void {}
 };

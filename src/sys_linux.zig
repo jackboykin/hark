@@ -52,6 +52,14 @@ pub fn connect(fd: posix.fd_t, addr: *const posix.sockaddr, len: posix.socklen_t
     };
 }
 
+pub fn getsockname(fd: posix.fd_t, addr: *posix.sockaddr, len: *posix.socklen_t) !void {
+    return switch (linux.errno(linux.getsockname(fd, addr, len))) {
+        .SUCCESS => {},
+        .NOBUFS => error.SystemResources,
+        else => |e| posix.unexpectedErrno(e),
+    };
+}
+
 /// Disconnects a datagram socket. Linux also frees the port it chose for
 /// the socket, so the next connect gets a new one.
 pub fn detach(fd: posix.fd_t) !void {

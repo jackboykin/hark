@@ -102,11 +102,11 @@ pub const Sim = struct {
         return .{ .ctx = s, .now_ns = &s.now_ns, .wall_sec = &s.wall_sec, .rng = s.prng.random(), .sendFn = sendErased, .wakeFn = wakeErased };
     }
 
-    fn sendErased(ctx: *anyopaque, ex: Exchange) graph.Error!graph.Exposure {
+    fn sendErased(ctx: *anyopaque, ex: Exchange) graph.Error!graph.Left {
         const s: *Sim = @ptrCast(@alignCast(ctx));
         const unsent = s.pending_unsent > 0;
         try s.send(ex);
-        return if (unsent) .none else .cleartext;
+        return .{ .exposure = if (unsent) .none else .cleartext, .from = if (ex.from == .learn) hereFor(ex.server) else null };
     }
 
     fn wakeErased(ctx: *anyopaque, id: u32, gen: u32, at_ns: i64) graph.Error!void {
@@ -126,7 +126,16 @@ pub const Sim = struct {
             const key = model.Key.of(.rrset, q.name, q.qtype);
             const event = ch.peek(.carrier, key);
             try ch.spend(.carrier, key);
-            if (try ch.choose(.carrier, event, 4, .{ .key = key }) != 0) return s.schedule(ex.id, s.now_ns, 0, .moved);
+            switch (try ch.choose(.carrier, event, 4, .{ .key = key })) {
+                0 => {},
+                3 => if (ex.from == .only) {
+                    // The pair is forgotten, so replies are no longer judged
+                    // as the reference's run judges them.
+                    s.departed = true;
+                    return s.schedule(ex.id, s.now_ns, 0, .rehomed);
+                } else return s.schedule(ex.id, s.now_ns, 0, .moved),
+                else => return s.schedule(ex.id, s.now_ns, 0, .moved),
+            }
         };
         // RFC 8109 root priming is not logged.
         if (!(q.name.isRoot() and q.qtype == .ns))
@@ -134,7 +143,8 @@ pub const Sim = struct {
         var asked = try s.ask(ex.server, q, ex.need);
         const tie = try s.tieOf(asked.final());
         const delay = s.latency(ex.server, asked);
-        const entry = s.findEntry(ex.server, q, ex.need) orelse {
+        const offered = dns.option(ex.wire, dns.edns_opt_cookie) catch null;
+        const entry = s.findEntry(ex.server, q, ex.need, offered) orelse {
             if (!s.serves(ex.server)) {
                 try s.hear(q, silence);
                 return s.schedule(ex.id, ex.deadline_ns, tie, .timeout);
@@ -162,6 +172,7 @@ pub const Sim = struct {
         var flags = entry.flags;
         flags.qr = true;
         flags.rd = query.header.flags.rd;
+        if (entry.badcookie) flags.rcode = @fromBackingInt(7);
         var question = q;
         switch (entry.echo) {
             .copy, .none => {},
@@ -175,18 +186,46 @@ pub const Sim = struct {
             .header = .{ .id = query.header.id, .flags = flags },
             .question = if (entry.echo == .none) null else question,
             .sections = .{ entry.answers, entry.authorities, entry.additionals },
+            .opt = try s.optOf(entry, ex.server, offered),
         };
         return s.deliver(ex, query, reply, delay, tie);
+    }
+
+    fn optOf(s: *Sim, e: *const rpl.Entry, server: na.Address, offered: ?[]const u8) !?rpl.Record {
+        if (e.cookie == .none and !e.badcookie) return null;
+        var rdata: []u8 = &.{};
+        if (e.cookie != .none) if (offered) |o| if (o.len >= 8) {
+            rdata = try s.arena.alloc(u8, 4 + 8 + 16);
+            mem.writeInt(u16, rdata[0..2], dns.edns_opt_cookie, .big);
+            mem.writeInt(u16, rdata[2..4], 8 + 16, .big);
+            rdata[4..12].* = o[0..8].*;
+            if (e.cookie == .forged) rdata[4] ^= 1;
+            rdata[12..28].* = serverCookie(server, o[0..8].*);
+        };
+        const opt: dns.ResourceRecord = .{ .name = .root, .rtype = .opt, .rclass = @fromBackingInt(dns.edns_udp_payload), .ttl = if (e.badcookie) 1 << 24 else 0, .rdata = rdata };
+        return .of(opt);
+    }
+
+    fn serverCookie(server: na.Address, client: [8]u8) [16]u8 {
+        var h = std.hash.Wyhash.init(0);
+        hashServer(&h, server);
+        h.update(&client);
+        return mem.toBytes(h.final()) ++ "hark-sim".*;
     }
 
     const Reply = struct {
         header: dns.Header,
         question: ?dns.Question,
         sections: [3][]const rpl.Record = .{ &.{}, &.{}, &.{} },
+        /// Echoes the query's client cookie, so it is no part of what the
+        /// server is known to say.
+        opt: ?rpl.Record = null,
     };
 
     fn serve(s: *Sim, r: Reply) !?[]const u8 {
-        return rpl.serve(s.arena, &s.reply_buf, r.header, r.question, r.sections) catch |err| switch (err) {
+        var sections = r.sections;
+        if (r.opt) |o| sections[2] = try mem.concat(s.arena, rpl.Record, &.{ sections[2], &.{o} });
+        return rpl.serve(s.arena, &s.reply_buf, r.header, r.question, sections) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => null,
         };
@@ -196,6 +235,7 @@ pub const Sim = struct {
         var said = reply;
         said.header.id = 0;
         said.question = null;
+        said.opt = null;
         const content = try s.serve(said) orelse return s.schedule(ex.id, ex.deadline_ns, tie, .timeout);
         try s.hear(query.question.?, std.hash.Wyhash.hash(0, content));
         var wire = try s.serve(reply) orelse return s.schedule(ex.id, ex.deadline_ns, tie, .timeout);
@@ -211,6 +251,13 @@ pub const Sim = struct {
     }
 
     const silence: u64 = 0;
+
+    fn hereFor(server: na.Address) na.AddressKey {
+        return switch (server) {
+            .ip4 => .ip4(.{ 198, 51, 100, 1 }, 0),
+            .ip6 => .ip6(.{ 0x20, 0x01, 0x0d, 0xb8 } ++ @as([11]u8, @splat(0)) ++ .{1}, 0),
+        };
+    }
 
     fn hear(s: *Sim, q: dns.Question, content: u64) !void {
         var nb: [dns.max_dotted_len + 1]u8 = undefined;
@@ -289,11 +336,12 @@ pub const Sim = struct {
         return false;
     }
 
-    fn findEntry(s: *const Sim, server: na.Address, q: dns.Question, need: Need) ?*const rpl.Entry {
+    fn findEntry(s: *const Sim, server: na.Address, q: dns.Question, need: Need, offered: ?[]const u8) ?*const rpl.Entry {
+        const paired = if (offered) |o| o.len >= 16 and mem.eql(u8, o[8..], &serverCookie(server, o[0..8].*)) else false;
         for (s.ranges) |*r| {
             if (!na.ipEqual(r.address, server)) continue;
             if (s.step < r.start or s.step > r.end) continue;
-            for (r.entries) |*e| if (entryMatches(e, q, need)) return e;
+            for (r.entries) |*e| if (entryMatches(e, q, need) and (paired or !e.match.cookie)) return e;
         }
         return null;
     }

@@ -9,6 +9,7 @@ const delegation = @import("delegation.zig");
 const dnssec = @import("dnssec.zig");
 const rrsig = @import("rrsig.zig");
 const ns_rtt = @import("ns_rtt.zig");
+const cookie = @import("cookie.zig");
 const graph = @import("graph.zig");
 const model = @import("model.zig");
 const trust = @import("trust.zig");
@@ -958,8 +959,8 @@ test "a send that shows less goes first, however slower, until the ask has shown
         wall: i64 = 0,
         sealed: na.AddressKey,
 
-        fn send(_: *anyopaque, _: graph.Exchange) graph.Error!graph.Exposure {
-            return .none;
+        fn send(_: *anyopaque, _: graph.Exchange) graph.Error!graph.Left {
+            return .{ .exposure = .none };
         }
         fn wake(_: *anyopaque, _: CellId, _: u32, _: i64) graph.Error!void {}
         fn quote(ctx: *anyopaque, server: na.AddressKey, need: Need) graph.Quote {
@@ -1058,8 +1059,10 @@ fn reap(g: *Graph, id: CellId, a: *Ask, qname: dns.Name, qtype: dns.RType, refus
             // Once more over a stream with plain case: a forger cannot follow there,
             // and a server that normalises 0x20 case answers.
             .mismatch, .malformed, .bounced => if (at.case == .random) .{ .need = .stream, .case = .plain } else continue,
-            // TC over a stream is a broken server, as good as a timeout.
-            .reply => |r| if (dns.Header.parse(r.wire[0..12]).flags.tc) (if (r.stream) continue else Way{ .need = .stream, .case = .random }) else {
+            // TC over a stream is a broken server, as good as a timeout, and so
+            // is BADCOOKIE: a server SHOULD take TCP for a cookie (RFC 7873
+            // §5.2.3). Over a datagram, the stream carries the cookie it gave.
+            .reply => |r| if (dns.Header.parse(r.wire[0..12]).flags.tc or cookie.isBadCookie(r.wire)) (if (r.stream) continue else Way{ .need = .stream, .case = .random }) else {
                 const msg = try g.read(at.exchange) orelse continue :heard .malformed;
                 const kept = if (delegation.shouldTrySibling(msg, a.zone)) null else try judge(g, msg, a.zone, qname, qtype);
                 if (kept) |k| {

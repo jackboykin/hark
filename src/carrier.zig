@@ -3,6 +3,7 @@
 
 const na = @import("net_address.zig");
 const quic = @import("quic.zig");
+const sys = @import("sys.zig");
 const Edge = @import("edge.zig");
 const DotSocket = @import("dot_socket.zig");
 const DoqSocket = @import("doq_socket.zig");
@@ -23,6 +24,12 @@ pub const Carrier = union(Kind) {
         switch (c.*) {
             inline else => |*x| x.close(),
         }
+    }
+
+    pub fn local(c: *const Carrier) !na.AddressKey {
+        return switch (c.*) {
+            inline else => |*x| sys.localOf(x.fd),
+        };
     }
 
     pub fn token(c: *const Carrier) u32 {

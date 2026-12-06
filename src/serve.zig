@@ -763,6 +763,7 @@ const Server = struct {
         logCounts("resolver", g.stats.resolver);
         if (s.e.sessions) |d| inline for (comptime std.enums.values(@import("carrier.zig").Kind)) |kind| logCounts(@tagName(kind), d.stats.get(kind));
         logCounts("trust", g.stats.trust);
+        logCounts("cookies", g.stats.cookies);
         logCounts("verify_memo", .{ .hits = g.verify_memo.hits, .misses = g.verify_memo.misses });
         logCounts("store", .{
             .held = Kib{ .bytes = g.store.held },

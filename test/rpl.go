@@ -66,6 +66,9 @@ type entry struct {
 	question                 []dns.RR
 	answer, authority, extra []dns.RR
 	queryLog                 []logRow
+
+	cookie    string
+	badcookie bool
 }
 
 type logRow struct {
@@ -133,6 +136,8 @@ type loadedEntry struct {
 	Drop, Unsigned bool
 	Bounce         bool
 	Echo           string
+	Cookie         string
+	Badcookie      bool
 	SignAs         string `json:"sign_as"`
 	Wildcard       string
 	DsFrom         []struct{ Owner, Zone string } `json:"ds_from"`
@@ -229,7 +234,7 @@ func (l *loadedEntry) entry() (*entry, error) {
 		return nil, fmt.Errorf("a bounce needs a raw socket: mark the scenario sim-only")
 	}
 	e := &entry{
-		match: map[string]bool{}, drop: l.Drop, echo: l.Echo, unsigned: l.Unsigned,
+		match: map[string]bool{}, drop: l.Drop, echo: l.Echo, unsigned: l.Unsigned, cookie: l.Cookie, badcookie: l.Badcookie,
 		reply: m.MsgHeader, edns: l.Edns, ede: -1, signAs: l.SignAs, wildcard: l.Wildcard,
 		dsFrom: map[string]string{}, question: m.Question, answer: m.Answer, authority: m.Ns, extra: m.Extra,
 	}

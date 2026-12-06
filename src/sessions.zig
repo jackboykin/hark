@@ -84,6 +84,7 @@ const Carried = struct {
 const Conn = struct {
     key: na.AddressKey,
     carrier: Carrier,
+    local: na.AddressKey,
     queued: std.ArrayList(*Carried) = .empty,
     pending: std.array_hash_map.Auto(carrier.QueryId, *Carried) = .empty,
     last_reply_ns: ?i64 = null,
@@ -156,24 +157,30 @@ pub fn quote(s: *const Sessions, server: na.AddressKey, need: graph.Need) graph.
     };
 }
 
-pub fn carry(s: *Sessions, ex: Exchange) !bool {
+/// The host's address the exchange's session leaves from, or null when no
+/// session carries it.
+pub fn carry(s: *Sessions, ex: Exchange) !?na.AddressKey {
     const key: na.AddressKey = .fromAddress(ex.server);
-    if (key.port != s.plain_port) return false;
+    if (key.port != s.plain_port) return null;
     const standings = s.standing.get(key);
     const b = s.best(key, standings);
     // Last, once the exchange is queued: a probe's dial evicts only idle sessions.
     defer s.probe(ex.server, key, standings, b.known);
     const c = switch (b.way) {
-        .plain => return false,
+        .plain => return null,
         .dial => |kind| blk: {
             if (s.find(key, kind)) |old| s.retire(old);
             break :blk s.dial(kind, ex.server, key) catch |err| switch (err) {
                 error.OutOfMemory => |e| return e,
-                else => return false,
+                else => return null,
             };
         },
         .session => |c| c,
     };
+    switch (ex.from) {
+        .any, .learn => {},
+        .only => |at| if (!c.local.eql(at)) return error.Rehomed,
+    }
     const e = s.edge;
     try e.timers.ensureUnusedCapacity(e.gpa, 1);
     try s.flights.ensureUnusedCapacity(e.gpa, 1);
@@ -187,9 +194,10 @@ pub fn carry(s: *Sessions, ex: Exchange) !bool {
     s.flights.putAssumeCapacity(ex.id, at);
     s.stats.getPtr(c.carrier).carried += 1;
     c.queued.appendAssumeCapacity(at);
-    if (!c.carrier.established() or c.queued.items.len > 1) return true;
+    const from = c.local;
+    if (!c.carrier.established() or c.queued.items.len > 1) return from;
     s.start(c) catch s.drop(c, .closed);
-    return true;
+    return from;
 }
 
 fn probe(s: *Sessions, server: na.Address, key: na.AddressKey, standings: ?*const Standings, known: u32) void {
@@ -258,13 +266,15 @@ fn dial(s: *Sessions, kind: Kind, server: na.Address, key: na.AddressKey) !*Conn
     const c = try e.gpa.create(Conn);
     errdefer e.gpa.destroy(c);
     s.next_token +%= 1;
+    var opened: Carrier = try .open(kind, e, &s.shared, server, s.dot_port, s.next_token);
+    errdefer opened.close();
     c.* = .{
         .key = key,
-        .carrier = try .open(kind, e, &s.shared, server, s.dot_port, s.next_token),
+        .carrier = opened,
+        .local = try opened.local(),
         .last_ns = e.now_ns,
         .dial_by_ns = e.now_ns + dial_timeout_ns,
     };
-    errdefer c.carrier.close();
     try s.rearm(c);
     s.conns.appendAssumeCapacity(c);
     const of = s.by_server.getOrPutAssumeCapacity(key);
@@ -463,6 +473,8 @@ fn onFire(s: *Sessions, c: *Conn) !void {
     try s.onNews(c, try c.carrier.fire(&s.shared));
 }
 
+const here: na.AddressKey = .ip4(.{ 198, 51, 100, 1 }, 0);
+
 test "a write lost while queries leave the handshake moves each query once" {
     const testing = std.testing;
     var e = try Edge.init(testing.allocator);
@@ -484,6 +496,7 @@ test "a write lost while queries leave the handshake moves each query once" {
             .state = .established,
             .session = .{ .gpa = testing.allocator, .handshake = null, .phase = .application, .read = .of(&secret), .write = .of(&secret) },
         } },
+        .local = here,
         .last_ns = 0,
         .dial_by_ns = 0,
     };
@@ -539,6 +552,7 @@ test "a handshake establishing under a full allocator leaves the DoT out buffer 
             .state = .handshaking,
             .session = .{ .gpa = e.work, .handshake = h, .phase = .handshake, .read = .of(&secret), .write = .of(&secret) },
         } },
+        .local = here,
         .last_ns = e.now_ns,
         .dial_by_ns = e.now_ns + dial_timeout_ns,
         .wake_ns = e.now_ns + dial_timeout_ns,
@@ -551,7 +565,7 @@ test "a handshake establishing under a full allocator leaves the DoT out buffer 
     const wire = [_]u8{ 0xab, 0xcd, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0x80, 0, 0, 0 };
     const queries = std.atomic.cache_line / @sizeOf(carrier.QueryId) + 1;
     for (1..queries + 1) |id| {
-        try testing.expect(try s.carry(.{ .id = @intCast(id), .server = server, .need = .datagram, .wire = &wire, .deadline_ns = e.now_ns + std.time.ns_per_s }));
+        try testing.expect(try s.carry(.{ .id = @intCast(id), .server = server, .need = .datagram, .wire = &wire, .deadline_ns = e.now_ns + std.time.ns_per_s }) != null);
     }
 
     failing.fail_index = failing.alloc_index;
@@ -590,6 +604,7 @@ test "a spent session keeps its pending to the end while a successor takes the r
             .state = .established,
             .session = .{ .gpa = testing.allocator, .handshake = null, .phase = .application, .read = .of(&secret), .write = .of(&secret) },
         } },
+        .local = here,
         .last_ns = 0,
         .dial_by_ns = 0,
     };
@@ -599,10 +614,12 @@ test "a spent session keeps its pending to the end while a successor takes the r
     s.setStanding(c.key, .doq, damping_ns, false);
     const wire = [_]u8{ 0xab, 0xcd, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0x80, 0, 0, 0 };
     const deadline = e.now_ns + std.time.ns_per_s;
-    try testing.expect(try s.carry(.{ .id = 1, .server = server, .need = .datagram, .wire = &wire, .deadline_ns = deadline }));
+    try testing.expectError(error.Rehomed, s.carry(.{ .id = 1, .server = server, .need = .datagram, .wire = &wire, .deadline_ns = deadline, .from = .{ .only = .ip4(.{ 198, 51, 100, 2 }, 0) } }));
+    try testing.expectEqual(0, s.flights.count());
+    try testing.expect(try s.carry(.{ .id = 1, .server = server, .need = .datagram, .wire = &wire, .deadline_ns = deadline, .from = .{ .only = here } }) != null);
     s.flush();
     c.carrier.dot.session.write.seq = 1 << 24;
-    try testing.expect(try s.carry(.{ .id = 2, .server = server, .need = .datagram, .wire = &wire, .deadline_ns = deadline }));
+    try testing.expect(try s.carry(.{ .id = 2, .server = server, .need = .datagram, .wire = &wire, .deadline_ns = deadline }) != null);
     try testing.expect(mem.findScalar(*Conn, s.conns.items, c) != null);
     try testing.expect(s.find(c.key, .dot) != c);
     try testing.expectEqual(1, c.pending.count());

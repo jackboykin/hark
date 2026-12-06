@@ -17,6 +17,7 @@ const os = switch (builtin.os.tag) {
 pub const socket = os.socket;
 const bind = os.bind;
 const connect = os.connect;
+const getsockname = os.getsockname;
 pub const detach = os.detach;
 pub const close = os.close;
 pub const listen = os.listen;
@@ -78,6 +79,15 @@ pub fn connectTo(fd: posix.fd_t, addr: *const na.Address) !void {
     var storage: PosixAddress = undefined;
     const sa_len = toSockaddr(addr, &storage);
     try connect(fd, &storage.any, sa_len);
+}
+
+pub fn localOf(fd: posix.fd_t) !na.AddressKey {
+    var sa: PosixAddress = undefined;
+    var len: posix.socklen_t = @sizeOf(PosixAddress);
+    try getsockname(fd, &sa.any, &len);
+    var key: na.AddressKey = .fromAddress(fromSockaddr(&sa));
+    key.port = 0;
+    return key;
 }
 
 pub fn bindTo(fd: posix.fd_t, addr: *const na.Address) !void {

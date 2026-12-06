@@ -17,6 +17,7 @@ test {
     _ = @import("carrier.zig");
     _ = @import("chaos.zig");
     _ = @import("config.zig");
+    _ = @import("cookie.zig");
     _ = @import("delegation.zig");
     _ = @import("denial.zig");
     _ = @import("dns.zig");
