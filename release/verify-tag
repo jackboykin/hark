@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+tag=$1
+test "$(git for-each-ref --format='%(tag)' "refs/tags/$tag")" = "$tag"
+git -c gpg.ssh.allowedSignersFile=release/allowed_signers verify-tag "$tag"
+git show "$tag:build.zig.zon" | grep -qF ".version = \"${tag#v}\","

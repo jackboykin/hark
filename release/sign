@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+tag=$1
+notes=$(realpath "$2")
+cd "$(dirname "$0")/.."
+repo=$(gh repo view --json nameWithOwner -q .nameWithOwner)
+work=$(mktemp -d)
+trap 'git worktree remove --force "$work/src" 2>/dev/null || true; rm -rf "$work"' EXIT
+
+holds() { diff <(gh api "repos/$repo/releases/$id" -q '.assets[] | "\(.digest | ltrimstr("sha256:"))  \(.name)"' | sort) <(sort "$1"); }
+
+test "$(gh api "repos/$repo/immutable-releases" -q .enabled)" = true
+git fetch -q origin "refs/tags/$tag:refs/tags/$tag"
+release/verify-tag "$tag"
+commit=$(git rev-parse "$tag^{commit}")
+git worktree add -q --detach "$work/src" "$commit"
+zig=$(release/zig)
+(cd "$work/src" && ZIG_GLOBAL_CACHE_DIR="$work/global" nice "$zig" build release --cache-dir "$work/cache" -p "$work/out")
+(cd "$work/out/release" && sha256sum *) > "$work/SHA256SUMS"
+
+id=$(gh api "repos/$repo/releases" --paginate -q ".[] | select(.tag_name == \"$tag\") | .id")
+[[ $id =~ ^[0-9]+$ ]]
+test "$(gh api "repos/$repo/releases/$id" -q .draft)" = true
+holds "$work/SHA256SUMS"
+for f in "$work"/out/release/*; do
+  gh attestation verify "$f" -R "$repo" --signer-workflow "$repo/.github/workflows/ci.yml" \
+    --source-ref "refs/tags/$tag" --source-digest "$commit" --deny-self-hosted-runners >/dev/null
+done
+
+read -r signer _ keytype key < release/allowed_signers
+echo "$keytype $key" > "$work/key.pub"
+ssh-keygen -Y sign -q -n file -f "$work/key.pub" "$work/SHA256SUMS"
+ssh-keygen -Y verify -n file -f release/allowed_signers -I "$signer" -s "$work/SHA256SUMS.sig" < "$work/SHA256SUMS"
+for f in SHA256SUMS SHA256SUMS.sig; do
+  gh api -X POST "https://uploads.github.com/repos/$repo/releases/$id/assets?name=$f" \
+    -H 'Content-Type: application/octet-stream' --input "$work/$f" >/dev/null
+done
+(cd "$work" && cat SHA256SUMS && sha256sum SHA256SUMS SHA256SUMS.sig) > "$work/all"
+
+# a draft can change until publishing locks it
+holds "$work/all"
+gh api -X PATCH "repos/$repo/releases/$id" -F draft=false -F body=@"$notes" >/dev/null
+holds "$work/all"
+gh release verify "$tag" -R "$repo" >/dev/null
+echo "published $tag"

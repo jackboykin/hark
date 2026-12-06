@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+arch=$(uname -m)
+case $arch in
+  x86_64) sha256=1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026 ;;
+  aarch64) sha256=9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8 ;;
+  *) echo "release/zig: no pinned zig for $arch" >&2; exit 1 ;;
+esac
+version=0.17.0
+tarball=zig-$arch-linux-$version.tar.xz
+dir=${XDG_CACHE_HOME:-$HOME/.cache}/hark/${tarball%.tar.xz}
+if [ ! -x "$dir/zig" ]; then
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  curl -sSfL --proto =https --tlsv1.3 -o "$tmp/$tarball" "https://ziglang.org/download/$version/$tarball"
+  echo "$sha256  $tmp/$tarball" | sha256sum -c --quiet >&2
+  mkdir -p "$tmp/zig" "$(dirname "$dir")"
+  tar -xJf "$tmp/$tarball" -C "$tmp/zig" --strip-components=1
+  rm -rf "$dir"
+  mv "$tmp/zig" "$dir"
+fi
+echo "$dir/zig"

@@ -1,0 +1,91 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+
+permissions: {}
+cache-mode: none
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: checkout
+        run: |
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "+$GITHUB_SHA:refs/ci"
+          git checkout -q refs/ci
+
+      - name: toolchains
+        run: |
+          dirname "$(release/zig)" >> "$GITHUB_PATH"
+          go=go1.27.3.linux-amd64.tar.gz
+          curl -sSfL --proto =https --tlsv1.3 -o "$RUNNER_TEMP/$go" "https://go.dev/dl/$go"
+          echo "65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40  $RUNNER_TEMP/$go" | sha256sum -c --quiet
+          tar -xzf "$RUNNER_TEMP/$go" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+
+      - run: zig build fmt
+      - run: zig build lint
+      - run: zig build test
+      - run: cd test && go test ./...
+        env:
+          GOTOOLCHAIN: local
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends qemu-user
+          zig build release-test -fqemu
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: checkout
+        run: |
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "+$GITHUB_SHA:refs/ci"
+          git checkout -q refs/ci
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "+$GITHUB_REF:$GITHUB_REF"
+            test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+            release/verify-tag "$GITHUB_REF_NAME"
+          fi
+
+      - run: '"$(release/zig)" build release'
+
+      - if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release
+          path: zig-out/release/
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [gate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release
+          path: dist
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: dist/*
+
+      - name: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --draft --verify-tag --title "hark ${GITHUB_REF_NAME#v}" --notes ""
