@@ -230,14 +230,14 @@ fn retryValid(retry: []const u8, odcid: []const u8) bool {
     return crypto.timing_safe.eql([Aead.tag_length]u8, tag, retry[retry.len - Aead.tag_length ..][0..Aead.tag_length].*);
 }
 
-fn decodePn(largest: ?u64, truncated: u64, len: usize) u64 {
+fn decodePn(largest: ?u64, truncated: u64, len: usize) ?u64 {
     const expected = if (largest) |l| l + 1 else 0;
     const win: u64 = @as(u64, 1) << @intCast(8 * len);
     const half = win / 2;
     const candidate = (expected & ~(win - 1)) | truncated;
-    if (candidate + half <= expected and candidate < (1 << 62) - win) return candidate + win;
+    if (candidate + half <= expected and candidate + win <= max_varint) return candidate + win;
     if (candidate > expected + half and candidate >= win) return candidate - win;
-    return candidate;
+    return if (candidate <= max_varint) candidate else null;
 }
 
 fn pnLen(pn: u64, largest_acked: ?u64) usize {
@@ -944,7 +944,7 @@ pub const Conn = struct {
         if (pkt.len < pn_at + 4 + 16) return false;
         var keys = s.rx.?;
         const h = keys.unmask(pkt, pn_at);
-        const pn = decodePn(s.largest_rx, h.truncated, h.len);
+        const pn = decodePn(s.largest_rx, h.truncated, h.len) orelse return false;
         const head = pn_at + h.len;
         var update = false;
         if (level == .application) {
@@ -1884,9 +1884,10 @@ test "RFC 9001 A.4: a Retry's tag proves it answers the Initial sent" {
     try testing.expect(!retryValid(&retry_packet, &hex("8394c8f03e515709")));
 }
 
-test "RFC 9000 A.3: a truncated packet number widens to the nearest" {
+test "RFC 9000 A.3: a truncated packet number widens to the nearest in the space" {
     try testing.expectEqual(0xa82f9b32, decodePn(0xa82f30ea, 0x9b32, 2));
     try testing.expectEqual(0, decodePn(null, 0, 1));
+    try testing.expectEqual(null, decodePn(max_varint, 0, 4));
 }
 
 test "RFC 8999 6: a Version Negotiation ends the dial only when it echoes the Initial" {
@@ -1954,7 +1955,7 @@ test "the hello leaves as full Initials that open back to it" {
         const pn_at = 1 + 4 + 1 + 8 + 1 + 1 + 2;
         try testing.expectEqual(0xc0, d[0] & 0xf0);
         const h = keys.unmask(d, pn_at);
-        const plain = keys.open(d, pn_at + h.len, decodePn(null, h.truncated, h.len)).?;
+        const plain = keys.open(d, pn_at + h.len, decodePn(null, h.truncated, h.len).?).?;
         var r: Reader = .{ .rest = plain };
         try testing.expectEqual(0x06, try r.byte());
         const off = try r.varint();
@@ -2038,14 +2039,14 @@ test "RFC 9001 5.4.2: a coalesced PING pads for its header protection sample" {
     try testing.expect(hs_end < d.len);
     const hs_pkt = d[0..hs_end];
     const hh = hs_tx.unmask(hs_pkt, hs_pn_at);
-    const hs_plain = hs_tx.open(hs_pkt, hs_pn_at + hh.len, decodePn(null, hh.truncated, hh.len)).?;
+    const hs_plain = hs_tx.open(hs_pkt, hs_pn_at + hh.len, decodePn(null, hh.truncated, hh.len).?).?;
     try testing.expectEqualSlices(u8, &.{ 0x01, 0x00, 0x00 }, hs_plain);
 
     const app_pkt = d[hs_end..];
     try testing.expectEqual(0x40, app_pkt[0] & 0xc0);
     const app_pn_at = 1 + c.dcid.len;
     const ah = app_tx.unmask(app_pkt, app_pn_at);
-    const app_plain = app_tx.open(app_pkt, app_pn_at + ah.len, decodePn(null, ah.truncated, ah.len)).?;
+    const app_plain = app_tx.open(app_pkt, app_pn_at + ah.len, decodePn(null, ah.truncated, ah.len).?).?;
     try testing.expectEqual(0x02, app_plain[0]);
 }
 
