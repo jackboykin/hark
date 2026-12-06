@@ -190,8 +190,9 @@ func (c *config) toml(listen netip.AddrPort, port uint16, hints []netip.Addr, an
 	line("dnssec = %t", anchor != "")
 	line("upstream-port = %d", port)
 	if c.dotPort != 0 {
-		line("encrypted-transport = %q", "opportunistic")
 		line("dot-port = %d", c.dotPort)
+	} else {
+		line("encrypted-transport = %q", "off")
 	}
 	line("allow-loopback-upstreams = true")
 	if c.staggerMs != nil {
