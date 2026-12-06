@@ -989,10 +989,11 @@ const QueryWire = struct {
     spelled: []const u8,
 };
 
-/// The question and an OPT record (RFC 6891 §6.1.2) with no options and DO
-/// its only flag, written into exactly its own length.
-pub fn buildQuery(gpa: Allocator, id: u16, qname: Name, qtype: RType, do_bit: bool, case_rng: ?std.Random) Allocator.Error!QueryWire {
-    const wire = try gpa.alloc(u8, header_len + qname.wire.len + 4 + opt_fixed_len);
+/// The question and an OPT record (RFC 6891 §6.1.2) with DO its only flag
+/// and `extra` its only option, written into exactly its own length.
+pub fn buildQuery(gpa: Allocator, id: u16, qname: Name, qtype: RType, do_bit: bool, case_rng: ?std.Random, extra: ?EdnsOption) Allocator.Error!QueryWire {
+    const rdlength = if (extra) |o| 4 + o.data.len else 0;
+    const wire = try gpa.alloc(u8, header_len + qname.wire.len + 4 + opt_fixed_len + rdlength);
     const hdr: Header = .{ .id = id, .flags = .{}, .qd_count = 1, .ar_count = 1 };
     hdr.serialize(wire[0..header_len]);
     const spelled = wire[header_len..][0..qname.wire.len];
@@ -1002,7 +1003,13 @@ pub fn buildQuery(gpa: Allocator, id: u16, qname: Name, qtype: RType, do_bit: bo
     mem.writeInt(u16, tail[0..2], @backingInt(qtype), .big);
     mem.writeInt(u16, tail[2..4], @backingInt(RClass.in), .big);
     const opt: OptRecord = .{ .udp_payload_size = edns_udp_payload, .extended_rcode = 0, .version = 0, .do_bit = do_bit, .options = &.{} };
-    tail[4..][0..opt_fixed_len].* = opt.fixed(0);
+    tail[4..][0..opt_fixed_len].* = opt.fixed(@intCast(rdlength));
+    if (extra) |o| {
+        const at = tail[4 + opt_fixed_len ..];
+        mem.writeInt(u16, at[0..2], o.code, .big);
+        mem.writeInt(u16, at[2..4], @intCast(o.data.len), .big);
+        @memcpy(at[4..], o.data);
+    }
     return .{ .wire = wire, .spelled = spelled };
 }
 
@@ -1355,13 +1362,12 @@ pub fn pad(out: []u8, msg: []const u8, block: usize) Error![]u8 {
     return out[0..grown];
 }
 
-pub fn hasOption(msg: []const u8, code: u16) Error!bool {
-    const opt = try findOpt(msg) orelse return false;
+pub fn option(msg: []const u8, code: u16) Error!?[]const u8 {
+    const opt = try findOpt(msg) orelse return null;
     const rdata = msg[opt.rdlength_at + 2 .. opt.end];
     var pos: usize = 0;
-    var found = false;
-    while (try nextEdnsOption(rdata, &pos)) |o| found = found or o.code == code;
-    return found;
+    while (try nextEdnsOption(rdata, &pos)) |o| if (o.code == code) return o.data;
+    return null;
 }
 
 /// Compression targets. Matching is byte-exact, so a pointer never changes a
@@ -1601,8 +1607,8 @@ test "an option is read from the additional section's OPT alone" {
     const opt = "\x00\x00\x29\x04\xd0\x00\x00\x00\x00\x00\x04" ++ "\x00\x0b\x00\x00";
     const additional = "\x00\x00\x80\x00\x00\x01\x00\x00\x00\x00\x00\x01" ++ question ++ opt;
     const answer = "\x00\x00\x80\x00\x00\x01\x00\x01\x00\x00\x00\x00" ++ question ++ opt;
-    try testing.expect(try hasOption(additional, edns_opt_tcp_keepalive));
-    try testing.expect(!try hasOption(answer, edns_opt_tcp_keepalive));
+    try testing.expect(try option(additional, edns_opt_tcp_keepalive) != null);
+    try testing.expect(try option(answer, edns_opt_tcp_keepalive) == null);
 }
 
 test "padding ends the OPT's options, whatever it holds and whatever follows it" {

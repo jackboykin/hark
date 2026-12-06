@@ -1453,7 +1453,7 @@ pub const Graph = struct {
         const rng = g.edge.rng;
         const qid = rng.int(u16);
         const arena = g.cell(id).arena.allocator();
-        const query = try dns.buildQuery(arena, qid, qname, qtype, g.cfg.trust_anchors != null, if (case == .random) rng else null);
+        const query = try dns.buildQuery(arena, qid, qname, qtype, g.cfg.trust_anchors != null, if (case == .random) rng else null, null);
         const sc = try arena.create(ExchangeScratch);
         const outcome = try arena.create(Value);
         const est = g.rtt.get(server);

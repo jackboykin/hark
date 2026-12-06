@@ -1146,7 +1146,7 @@ pub const Conn = struct {
         if (data.len < 2 + 12 or mem.readInt(u16, data[0..2], .big) != data.len - 2) return error.DoqProtocolError;
         const msg = data[2..];
         if (mem.readInt(u16, msg[0..2], .big) != 0) return error.DoqProtocolError;
-        if (dns.hasOption(msg, dns.edns_opt_tcp_keepalive) catch false) return error.DoqProtocolError;
+        if ((dns.option(msg, dns.edns_opt_tcp_keepalive) catch null) != null) return error.DoqProtocolError;
         st.done = true;
         if (st.send == .due) c.owe_sends -= 1;
         st.send = .none;
