@@ -137,25 +137,27 @@ pub fn write(fd: posix.fd_t, buf: []const u8) !usize {
     }
 }
 
-/// O_NONBLOCK would change the open file, which stderr shares with whoever
-/// else holds it.
-pub fn writeNoWait(fd: posix.fd_t, buf: []const u8) !usize {
-    const iov = [1]posix.iovec_const{.{ .base = buf.ptr, .len = buf.len }};
-    while (true) {
-        const rc = linux.pwritev2(fd, &iov, 1, -1, linux.RWF.NOWAIT);
-        return switch (linux.errno(rc)) {
-            .SUCCESS => rc,
-            .AGAIN => error.WouldBlock,
-            .INTR => continue,
-            .OPNOTSUPP, .NOSYS => error.Unsupported,
-            .BADF => unreachable,
-            .IO => error.InputOutput,
-            .NOSPC => error.NoSpaceLeft,
-            .PIPE => error.BrokenPipe,
-            .NOMEM => error.SystemResources,
-            else => |e| posix.unexpectedErrno(e),
-        };
-    }
+pub const Sink = enum { socket, pipe, other };
+
+pub fn sinkOf(fd: posix.fd_t) Sink {
+    var st = std.mem.zeroes(linux.Statx);
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st)) != .SUCCESS) return .other;
+    if (linux.S.ISSOCK(st.mode)) return .socket;
+    if (linux.S.ISFIFO(st.mode)) return .pipe;
+    return .other;
+}
+
+pub fn sendNoWait(fd: posix.fd_t, buf: []const u8) !usize {
+    return sendto(fd, buf, linux.MSG.DONTWAIT, null, 0);
+}
+
+/// O_NONBLOCK set on `fd` itself would reach everyone who shares its open file.
+pub fn reopenNoWait(fd: posix.fd_t) !posix.fd_t {
+    var buf: [32]u8 = undefined;
+    const path = std.mem.printSentinel(&buf, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
+    const rc = linux.open(path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.Unavailable;
+    return @intCast(rc);
 }
 
 /// Takes the kernel's `linux.sigset_t`, not `posix.sigset_t`: linking libc

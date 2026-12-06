@@ -23,7 +23,10 @@ pub const close = os.close;
 pub const listen = os.listen;
 pub const sendto = os.sendto;
 pub const write = os.write;
-pub const writeNoWait = os.writeNoWait;
+pub const Sink = os.Sink;
+pub const sinkOf = os.sinkOf;
+pub const sendNoWait = os.sendNoWait;
+pub const reopenNoWait = os.reopenNoWait;
 
 pub const PosixAddress = extern union {
     any: posix.sockaddr,

@@ -29,6 +29,7 @@ var lasting: hark.slab.Tenant = .in(&reserve, &owed);
 var work: hark.slab.Tenant = .in(&reserve, &owed);
 
 pub fn main(init: std.process.Init) u8 {
+    hark.log.open();
     defer hark.log.drain();
     const status: u8 = if (command(init)) 0 else |_| 1;
     reserve.drain();
