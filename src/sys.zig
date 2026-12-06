@@ -39,7 +39,7 @@ pub fn toSockaddr(addr: *const na.Address, storage: *PosixAddress) posix.socklen
         .ip4 => |ip4| {
             storage.in = .{
                 .port = mem.nativeToBig(u16, ip4.port),
-                .addr = @bitCast(ip4.bytes),
+                .addr = mem.bytesToValue(u32, &ip4.bytes),
             };
             return @sizeOf(posix.sockaddr.in);
         },
@@ -59,7 +59,7 @@ pub fn fromSockaddr(sa: *const PosixAddress) na.Address {
     return switch (sa.any.family) {
         posix.AF.INET => .{ .ip4 = .{
             .port = mem.bigToNative(u16, sa.in.port),
-            .bytes = @bitCast(sa.in.addr),
+            .bytes = mem.toBytes(sa.in.addr),
         } },
         posix.AF.INET6 => .{ .ip6 = .{
             .port = mem.bigToNative(u16, sa.in6.port),

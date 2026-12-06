@@ -33,7 +33,7 @@ const PktInfo = extern struct {
         p.* = switch (to) {
             .ip4 => .{
                 .hdr = .{ .len = @offsetOf(PktInfo, "info") + @sizeOf(linux.in_pktinfo), .level = linux.IPPROTO.IP, .type = linux.IP.PKTINFO },
-                .info = .{ .v4 = .{ .ifindex = 0, .spec_dst = @bitCast(source[0..4].*), .addr = 0 } },
+                .info = .{ .v4 = .{ .ifindex = 0, .spec_dst = mem.bytesToValue(u32, source[0..4]), .addr = 0 } },
             },
             .ip6 => .{
                 .hdr = .{ .len = @offsetOf(PktInfo, "info") + @sizeOf(linux.in6_pktinfo), .level = linux.IPPROTO.IPV6, .type = linux.IPV6.PKTINFO },
@@ -98,7 +98,7 @@ pub fn local(b: *const Batch, i: usize) Local {
     const p = &b.infos[i];
     var l: Local = @splat(0);
     switch (p.hdr.level) {
-        linux.IPPROTO.IP => l[0..4].* = @bitCast(p.info.v4.spec_dst),
+        linux.IPPROTO.IP => l[0..4].* = mem.toBytes(p.info.v4.spec_dst),
         linux.IPPROTO.IPV6 => l = p.info.v6.addr,
         else => unreachable,
     }
