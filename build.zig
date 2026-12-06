@@ -18,29 +18,8 @@ pub fn build(b: *std.Build) !void {
     build_opts.addOption([]const u8, "version", zon.version);
     const build_options_mod = build_opts.createModule();
 
-    const mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "build_options", .module = build_options_mod },
-        },
-    });
-
-    const exe = b.addExecutable(.{
-        .name = "hark",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{
-                .{ .name = "hark", .module = mod },
-                .{ .name = "build_options", .module = build_options_mod },
-            },
-        }),
-    });
-    exe.pie = true;
+    const mod = harkModule(b, target, optimize, build_options_mod);
+    const exe = harkExe(b, mod, strip, build_options_mod);
     if (b.option(bool, "bench-layout", "LLVM and lld, a section per function, for bench/layouts.sh") orelse false) {
         exe.use_llvm = true;
         exe.use_lld = true;
@@ -102,6 +81,54 @@ pub fn build(b: *std.Build) !void {
     // It reads its own file list, which the build cannot see change.
     lint.has_side_effects = true;
     b.step("lint", "Check what zig fmt leaves alone (lint.zig)").dependOn(&lint.step);
+
+    const release = b.step("release", "Build every file a release ships: a binary per shipped architecture and the systemd unit");
+    release.dependOn(&b.addInstallFileWithDir(b.path("systemd/hark.service"), .{ .custom = "release" }, "hark.service").step);
+    const release_test = b.step("release-test", "Test every release architecture as built for release (-fqemu runs the foreign ones)");
+    for ([_]struct { std.Target.Cpu.Arch, bool }{
+        .{ .x86_64, true },
+        .{ .aarch64, true },
+        // s390x is tested, not shipped: it is the big-endian one.
+        .{ .s390x, false },
+    }) |t| {
+        const arch, const shipped = t;
+        const query = try std.Target.Query.parse(.{ .arch_os_abi = b.fmt("{t}-linux.4.12", .{arch}), .cpu_features = "baseline" });
+        const each = harkModule(b, b.resolveTargetQuery(query), .ReleaseSafe, build_options_mod);
+        if (shipped) release.dependOn(&b.addInstallArtifact(harkExe(b, each, true, build_options_mod), .{
+            .dest_dir = .{ .override = .{ .custom = "release" } },
+            .dest_sub_path = b.fmt("hark-{s}-{t}-linux", .{ zon.version, arch }),
+        }).step);
+        const tests = b.addRunArtifact(b.addTest(.{ .root_module = each, .use_llvm = true }));
+        tests.clearEnvironment();
+        release_test.dependOn(&tests.step);
+    }
+}
+
+fn harkModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, options: *std.Build.Module) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "build_options", .module = options }},
+    });
+}
+
+fn harkExe(b: *std.Build, hark: *std.Build.Module, strip: bool, options: *std.Build.Module) *std.Build.Step.Compile {
+    const exe = b.addExecutable(.{
+        .name = "hark",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = hark.resolved_target,
+            .optimize = hark.optimize,
+            .strip = strip,
+            .imports = &.{
+                .{ .name = "hark", .module = hark },
+                .{ .name = "build_options", .module = options },
+            },
+        }),
+    });
+    exe.pie = true;
+    return exe;
 }
 
 fn declareInputs(b: *std.Build, run: *std.Build.Step.Run, root: []const u8) !void {
