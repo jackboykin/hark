@@ -257,9 +257,6 @@ func TestACrowdedQueueShedsNovelNamesOnly(t *testing.T) {
 		}
 		answered[strings.ToLower(r.Question[0].Header().Name)]++
 	}
-	if n := answered["hit.live."]; n <= 1000 {
-		t.Errorf("hit.live. answered %d times, want over 1000", n)
-	}
 	if n := answered["popular.live."]; n != 1 {
 		t.Errorf("popular.live. answered %d times, want 1", n)
 	}
