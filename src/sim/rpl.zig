@@ -70,7 +70,7 @@ pub const Entry = struct {
     drop: bool = false,
     bounce: bool = false,
     echo: enum { copy, upper, none } = .copy,
-    cookie: enum { none, echo, forged } = .none,
+    cookie: enum { none, echo, forged, bare } = .none,
     badcookie: bool = false,
     unsigned: bool = false,
     sign_as: ?dns.Name = null,
@@ -376,6 +376,8 @@ const Parser = struct {
                         e.cookie = .echo;
                     } else if (eqlIgnoreCase(t, "cookie_forged")) {
                         e.cookie = .forged;
+                    } else if (eqlIgnoreCase(t, "cookie_bare")) {
+                        e.cookie = .bare;
                     } else if (!eqlIgnoreCase(t, "copy_id") and !eqlIgnoreCase(t, "copy_query")) {
                         return p.fail("unknown ADJUST flag");
                     }

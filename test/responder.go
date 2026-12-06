@@ -272,7 +272,10 @@ func (r *responder) reply(addr netip.Addr, q *dns.Msg, tcp bool) *dns.Msg {
 		if e.cookie == "forged" {
 			echo[0] ^= 1
 		}
-		m.Pseudo = append(m.Pseudo, &dns.COOKIE{Cookie: hex.EncodeToString(append(echo, serverCookie(addr, client)...))})
+		if e.cookie != "bare" {
+			echo = append(echo, serverCookie(addr, client)...)
+		}
+		m.Pseudo = append(m.Pseudo, &dns.COOKIE{Cookie: hex.EncodeToString(echo)})
 	}
 	return m
 }

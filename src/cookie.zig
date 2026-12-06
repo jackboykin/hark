@@ -97,7 +97,9 @@ pub fn judge(jar: *Jar, server: na.AddressKey, sent: Sent, reply: []const u8, st
         .fresh => |c| .{ c, false },
         .paired => |c| .{ c, true },
     };
-    const got = try dns.option(reply, dns.edns_opt_cookie) orelse {
+    const opt = try dns.option(reply, dns.edns_opt_cookie);
+    // Some servers copy an option they do not know: ours alone is no cookie.
+    const got = if (opt != null and !mem.eql(u8, opt.?, &ours)) opt.? else {
         // RFC 7873 §5.3: a server that gave a pair answers with a cookie,
         // so a reply without one is discarded. Only a stream, which no
         // forger can follow, shows the server has stopped.
@@ -111,7 +113,7 @@ pub fn judge(jar: *Jar, server: na.AddressKey, sent: Sent, reply: []const u8, st
         jar.write(server, now_ms).* = .quiet(now_ms);
         return .quieted;
     };
-    // RFC 7873 §4: a response's cookie is 16 to 40 octets.
+    // RFC 7873 §4: ours and the server's make 16 to 40 octets.
     if (got.len < 16 or got.len > 40 or !mem.eql(u8, got[0..8], &ours)) return .forged;
     if (paired) {
         if (holding(jar, server, ours)) |h| h.is.pair.keep(got[8..]);
@@ -211,12 +213,15 @@ test "a client cookie is never offered twice to a server that has not answered w
     try testing.expect(!mem.eql(u8, &f.ask(0).sent.fresh, &f.ask(0).sent.fresh));
 }
 
-test "a server that answers without a cookie is sent none for five minutes" {
-    var f: Fixture = try .init();
-    defer f.deinit();
-    try testing.expectEqual(.quieted, f.hear(f.ask(0).sent, null, "", false, Fixture.here));
-    try testing.expect(f.ask(quiet_ms - 1).option() == null);
-    try testing.expect(f.ask(quiet_ms).from == .learn);
+test "a server that answers without a cookie, or with only ours, is sent none for five minutes" {
+    for ([_]bool{ false, true }) |ours| {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        const sent = f.ask(0).sent;
+        try testing.expectEqual(.quieted, f.hear(sent, if (ours) sent.fresh else null, "", false, Fixture.here));
+        try testing.expect(f.ask(quiet_ms - 1).option() == null);
+        try testing.expect(f.ask(quiet_ms).from == .learn);
+    }
 }
 
 test "a pair's reply without its cookie is discarded, and unpairs only over a stream" {
@@ -237,7 +242,7 @@ test "an echo of another client cookie, or of an illegal length, is forged" {
     other[0] ^= 1;
     try testing.expectEqual(.forged, f.hear(sent, other, "sssssssssssssss1", false, Fixture.here));
     const s: [33]u8 = @splat('s');
-    for ([_]usize{ 0, 1, 7, 33 }) |n| try testing.expectEqual(.forged, f.hear(sent, sent.fresh, s[0..n], false, Fixture.here));
+    for ([_]usize{ 1, 7, 33 }) |n| try testing.expectEqual(.forged, f.hear(sent, sent.fresh, s[0..n], false, Fixture.here));
     try testing.expectEqual(.learned, f.hear(sent, sent.fresh, s[0..32], false, Fixture.here));
 }
 

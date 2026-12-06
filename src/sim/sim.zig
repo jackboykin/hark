@@ -195,12 +195,14 @@ pub const Sim = struct {
         if (e.cookie == .none and !e.badcookie) return null;
         var rdata: []u8 = &.{};
         if (e.cookie != .none) if (offered) |o| if (o.len >= 8) {
-            rdata = try s.arena.alloc(u8, 4 + 8 + 16);
+            const theirs = serverCookie(server, o[0..8].*);
+            const given: usize = if (e.cookie == .bare) 0 else theirs.len;
+            rdata = try s.arena.alloc(u8, 4 + 8 + given);
             mem.writeInt(u16, rdata[0..2], dns.edns_opt_cookie, .big);
-            mem.writeInt(u16, rdata[2..4], 8 + 16, .big);
+            mem.writeInt(u16, rdata[2..4], @intCast(8 + given), .big);
             rdata[4..12].* = o[0..8].*;
             if (e.cookie == .forged) rdata[4] ^= 1;
-            rdata[12..28].* = serverCookie(server, o[0..8].*);
+            @memcpy(rdata[12..], theirs[0..given]);
         };
         const opt: dns.ResourceRecord = .{ .name = .root, .rtype = .opt, .rclass = @fromBackingInt(dns.edns_udp_payload), .ttl = if (e.badcookie) 1 << 24 else 0, .rdata = rdata };
         return .of(opt);
