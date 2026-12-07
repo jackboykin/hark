@@ -11,29 +11,42 @@ Things:
 - Deterministic simulation testing under seeded chaos
 - Zero dependencies
 
-## Running
+## Install
 
-- **systemd**: `zig build` installs [`hark.service`](systemd/hark.service), which runs hark sandboxed.
-- **NixOS**: the flake provides a module that runs the systemd unit. Import it and enable `services.hark`.
-
-hark runs as a server. By default it listens on `127.0.0.1:53` and `[::1]:53`. Only `clients` are answered. See the example config [`hark.toml.example`](hark.toml.example) to tune any value yourself.
+Download a binary and `hark.service` from the [latest release](../../releases/latest), then:
 
 ```console
-hark serve                                 # built-in defaults
-hark serve --config /etc/hark/hark.toml    # serve with a custom config
-hark check --config /etc/hark/hark.toml    # check that a config is valid
+sudo install -m755 hark-*-linux /usr/local/bin/hark
+sudo install -m644 hark.service /etc/systemd/system/
+sudo systemctl enable --now hark
+dig @127.0.0.1 example.com +dnssec    # the ad flag means it validated
 ```
+
+On NixOS, import the flake's module and enable `services.hark`.
+
+To use it, set `DNS=127.0.0.1` and `Domains=~.` in `/etc/systemd/resolved.conf`, or `nameserver 127.0.0.1` in `/etc/resolv.conf`.
+
+hark reads `/etc/hark/hark.toml` if it exists. By default it answers only the local machine. [`hark.toml.example`](hark.toml.example) lists every setting.
 
 ## Building
 
-Requires Zig 0.17 and Linux 4.12+. `nix develop` gives Zig 0.17 and the Go the live harness runs on.
+Requires Zig 0.17 and Linux 4.12+. `nix develop` gives Zig and the Go the live harness runs on.
 
 ```console
-zig build -Doptimize=ReleaseSafe
+zig build -Doptimize=ReleaseSafe                  # zig-out/bin/hark
 zig build test                                    # unit tests and every scenario replayed
 nix develop -c sh -c 'cd test && go test ./...'   # the live harness
 ```
 
-Binary at `zig-out/bin/hark`.
+The bench in `bench/` sets resolvers against each other. Run it in `nix develop .#bench` on an idle machine.
 
-The bench in `bench/` sets resolvers against each other on loopback. Run it in `nix develop .#bench` on an idle machine, against a release build.
+## Releases
+
+Each release is built twice, by CI and apart from it, and published only if the two builds match byte for byte. The checksums are signed with a hardware key, listed in [`release/allowed_signers`](release/allowed_signers):
+
+```console
+ssh-keygen -Y verify -f allowed_signers -I hark -n file -s SHA256SUMS.sig < SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+Building a tag with `"$(release/zig)" build release` gives the same bytes.
