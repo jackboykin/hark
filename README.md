@@ -3,13 +3,19 @@
 hark is a fast, validating, recursive DNS resolver
 
 Things:
+- DNSSEC validation with traditional RSA, ECDSA, Ed25519 and post-quantum ML-DSA-44 signatures
+- Post-quantum downgrade refusal, with one-shot TCP for zones signed with large algorithms
 - Opportunistic encryption over TLS and QUIC
-- Extreme memory efficiency and discipline
-- Post-quantum DNSSEC with downgrade refusal
-- One-shot TCP for zones signed with large algorithms
+- QNAME minimization, DNS64, serve-stale, prefetch, and stub zones
+- Aggressive use of NSEC/NSEC3 for synthesized records
 - Hedged queries across nameservers
+- Anti-spoofing and hardening against published attacks on resolvers
+- Memory safety: release builds keep all of zig's bounds, overflow, and tag checks
+- Extreme memory efficiency and discipline
 - Deterministic simulation testing under seeded chaos
 - Zero dependencies
+
+Not in hark: rate limiting for clients, encryption to clients, use of more than one core, live config reload.
 
 ## Install
 
