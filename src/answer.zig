@@ -311,7 +311,7 @@ fn build(d: *const Desk, arena: Allocator, root: model.CellId, q: dns.Question, 
                 hop.life = lifeOf(g, v.proven_until_ns);
             },
             // Reached only under CD: a failed verdict proved nothing, so it bounds no TTL.
-            .failed => secure = false,
+            .failure => secure = false,
             .pending => unreachable,
         }
     }

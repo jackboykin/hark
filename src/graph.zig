@@ -318,14 +318,14 @@ pub const Cell = struct {
     const Settlement = union(enum) { pending, fact: *Value, failure: Failure };
 
     pub fn Read(comptime T: type) type {
-        return union(enum) { pending, failed: Failure, fact: *const T };
+        return union(enum) { pending, failure: Failure, fact: *const T };
     }
 
     pub fn read(c: *const Cell, comptime k: Kind) Read(model.Payload(k)) {
         std.debug.assert(c.key.kind == k);
         return switch (c.settlement) {
             .pending => .pending,
-            .failure => |why| .{ .failed = why },
+            .failure => |why| .{ .failure = why },
             .fact => |v| .{ .fact = &@field(v.*, @tagName(k)) },
         };
     }
@@ -334,7 +334,7 @@ pub const Cell = struct {
         return switch (c.key.kind) {
             inline .rrset, .stub => |k| switch (c.read(k)) {
                 .pending => .pending,
-                .failed => |why| .{ .failed = why },
+                .failure => |why| .{ .failure = why },
                 .fact => |r| .{ .fact = r },
             },
             .cut, .addr, .answer, .ds, .dnskey, .secure, .exchange, .refresh, .ahead, .span => unreachable,

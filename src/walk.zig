@@ -284,7 +284,7 @@ pub fn runAnswer(comptime k: model.Kind, g: *Graph, id: CellId) !graph.Step(k) {
             const last = g.cell(hop.set);
             const kind_of_reply = switch (last.reply()) {
                 .pending => return .pending,
-                .failed => |why| return failAnswer(k, g, why),
+                .failure => |why| return failAnswer(k, g, why),
                 .fact => |r| r.kind,
             };
             // The RRSIGs ending an RRSIG question are never signed (RFC 4035 §2.2):
@@ -361,7 +361,7 @@ pub fn runCut(g: *Graph, id: CellId) !graph.Step(.cut) {
     const parent = try g.need(id, .cut, parent_name, {}) orelse return .fail(.unreachable_authority);
     const pc = switch (parent.read()) {
         .pending => return .pending,
-        .failed => |why| return .fail(why),
+        .failure => |why| return .fail(why),
         .fact => |cut| cut.*,
     };
     // No cut below a name that does not exist (RFC 8020), and none kept, or
@@ -436,7 +436,7 @@ pub fn start(g: *Graph, id: CellId, qname: dns.Name, from: dns.Name, slot: *Opti
         const c = g.cell(slot.*.unwrap().?);
         const why = switch (c.read(.cut)) {
             .pending => return .pending,
-            .failed => |why| why,
+            .failure => |why| why,
             .fact => return .{ .cut = slot.*.unwrap().? },
         };
         if (why.name != .unplaced) return .{ .failed = why };
@@ -473,7 +473,7 @@ pub fn runAddr(g: *Graph, id: CellId) !graph.Step(.addr) {
     const rs = try g.need(id, .rrset, host, family) orelse return .fail(.unreachable_authority);
     const r = switch (rs.read()) {
         .pending => return .pending,
-        .failed => |why| return .fail(why),
+        .failure => |why| return .fail(why),
         .fact => |r| r,
     };
     var expires = rs.cell.expires();
@@ -481,7 +481,7 @@ pub fn runAddr(g: *Graph, id: CellId) !graph.Step(.addr) {
         const j = try trust.needSecure(g, id, rs.id) orelse return .fail(.unreachable_authority);
         switch (j.read()) {
             .pending => return .pending,
-            .failed => |why| return .fail(why),
+            .failure => |why| return .fail(why),
             .fact => {},
         }
         expires = @min(expires, j.cell.expires());
@@ -639,7 +639,7 @@ fn aboveSays(g: *Graph, id: CellId, above: OptionalCellId) !enum { waits, answer
     const verdict = try trust.needSecure(g, id, above.unwrap() orelse return .silent) orelse return .silent;
     return switch (verdict.read()) {
         .pending => .waits,
-        .failed => .silent,
+        .failure => .silent,
         .fact => |v| if (v.status == .secure) .answers else .silent,
     };
 }
@@ -1023,7 +1023,7 @@ fn reap(g: *Graph, id: CellId, a: *Ask, qname: dns.Name, qtype: dns.RType, refus
                 i += 1;
                 continue;
             },
-            .failed => |why| {
+            .failure => |why| {
                 std.debug.assert(why.name == .memory);
                 return error.OutOfMemory;
             },
@@ -1111,7 +1111,7 @@ fn gatherServers(g: *Graph, id: CellId, a: *Ask) !enum { pending, none, stopped,
         const cut = switch (held.read()) {
             .pending => return .pending,
             .fact => |cut| cut,
-            .failed => |why| switch (why.cause()) {
+            .failure => |why| switch (why.cause()) {
                 .zone => return .none,
                 .host => {
                     a.local = true;
@@ -1230,7 +1230,7 @@ fn unlearned(g: *Graph, id: CellId, a: *Ask, found: *Ask.Found, left: *Left, hos
     if (!g.holdsInput(id, aid)) return true;
     const why = switch (c.read(.addr)) {
         .pending => unreachable,
-        .failed => |why| why,
+        .failure => |why| why,
         .fact => |addrs| {
             for (addrs.*) |x| a.offer(g, found, x);
             return false;

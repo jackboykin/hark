@@ -119,7 +119,7 @@ pub fn runDs(g: *Graph, id: CellId) !Step(.ds) {
     const parent_keys = try g.need(id, .dnskey, parent_zone, {}) orelse return .fail(.unreachable_authority);
     switch (switch (parent_keys.read()) {
         .pending => return .pending,
-        .failed => |why| return .fail(why),
+        .failure => |why| return .fail(why),
         .fact => |keys| keys.status,
     }) {
         // `absent`: the walked parent is no zone, so a zone above it signs
@@ -149,7 +149,7 @@ pub fn runDs(g: *Graph, id: CellId) !Step(.ds) {
 fn judgeDs(g: *Graph, id: CellId, zone: dns.Name, rs: graph.Input(.rrset)) !Judged(.ds) {
     const r = switch (rs.read()) {
         .pending => unreachable,
-        .failed => |why| return .{ .fault = .{ .input = why } },
+        .failure => |why| return .{ .fault = .{ .input = why } },
         .fact => |r| r,
     };
     var below: usize = no_bound;
@@ -165,7 +165,7 @@ fn judgeDs(g: *Graph, id: CellId, zone: dns.Name, rs: graph.Input(.rrset)) !Judg
         const keys = try g.need(id, .dnskey, signer, {}) orelse return .{ .fault = .{ .input = .unreachable_authority } };
         const status = switch (keys.read()) {
             .pending => return .{ .step = .pending },
-            .failed => |why| return .{ .fault = .{ .input = why } },
+            .failure => |why| return .{ .fault = .{ .input = why } },
             .fact => |k| k.status,
         };
         // A signer proven no zone holds nothing: retry with the next one up.
@@ -213,12 +213,12 @@ pub fn runAhead(g: *Graph, id: CellId) !Step(.ahead) {
     const s = g.cell(id).scratch.ahead;
     const name = g.cell(id).name;
     const done: Step(.ahead) = .settle({}, g.now());
-    const judge_id = switch (g.cell(id).key.rtype) {
-        .dnskey => (try g.need(id, .dnskey, name, {}) orelse return done).id,
-        .ds => (try g.need(id, .ds, name, {}) orelse return done).id,
-        else => (try needSecure(g, id, s.rrset.unwrap() orelse return done) orelse return done).id,
+    const judged = switch (g.cell(id).key.rtype) {
+        .dnskey => (try g.need(id, .dnskey, name, {}) orelse return done).cell.settled(),
+        .ds => (try g.need(id, .ds, name, {}) orelse return done).cell.settled(),
+        else => (try needSecure(g, id, s.rrset.unwrap() orelse return done) orelse return done).cell.settled(),
     };
-    return if (g.cell(judge_id).settled()) done else .pending;
+    return if (judged) done else .pending;
 }
 
 pub fn signedDown(g: *Graph, zone: dns.Name) !bool {
@@ -242,14 +242,14 @@ pub fn runDnskey(g: *Graph, id: CellId) !Step(.dnskey) {
     if (try signedDown(g, zone)) _ = try g.need(id, .rrset, zone, .dnskey);
     const ds = switch (dc.read()) {
         .pending => return .pending,
-        .failed => |why| return .fail(why),
+        .failure => |why| return .fail(why),
         .fact => |ds| ds,
     };
     if (ds.status != .secure) return .settle(.{ .status = ds.status }, dc.cell.expires());
     const rs = try g.need(id, .rrset, zone, .dnskey) orelse return .fail(.unreachable_authority);
     const r = switch (rs.read()) {
         .pending => return .pending,
-        .failed => |why| return .fail(why),
+        .failure => |why| return .fail(why),
         .fact => |r| r,
     };
     if (r.kind != .answer) return failChain(.dnskey, g, id, rs.id);
@@ -300,7 +300,7 @@ pub fn runSecure(g: *Graph, id: CellId) !Step(.secure) {
     const zd = try g.need(id, .ds, zone, {}) orelse return .fail(.unreachable_authority);
     const zone_ds = switch (zd.read()) {
         .pending => return .pending,
-        .failed => |why| return .fail(why),
+        .failure => |why| return .fail(why),
         .fact => |ds| ds,
     };
     switch (zone_ds.status) {
@@ -365,7 +365,7 @@ fn judge(g: *Graph, id: CellId, s: *SecureScratch, t: *const graph.Cell, zd: *co
                         s.next = c.slot;
                         return .{ .step = .pending };
                     },
-                    .failed => |why| break :f .{ .input = why },
+                    .failure => |why| break :f .{ .input = why },
                     .fact => |keys| keys,
                 };
                 s.expires = @min(s.expires, kc.cell.expires());
@@ -548,7 +548,7 @@ fn probe(g: *Graph, id: CellId, above: dns.Name, deepest: dns.Name) !union(enum)
         const ds = try g.need(id, .ds, candidate, {}) orelse return .{ .stopped = .unreachable_authority };
         switch (ds.read()) {
             .pending => return .pending,
-            .failed => |why| if (why.cause() == .asker) return .{ .stopped = why },
+            .failure => |why| if (why.cause() == .asker) return .{ .stopped = why },
             .fact => |f| if (f.status == .insecure) return .{ .insecure = ds.cell.expires() },
         }
     }
