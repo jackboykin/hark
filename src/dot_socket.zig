@@ -3,8 +3,7 @@
 edge: *Edge,
 token: u32,
 fd: posix.fd_t,
-state: enum { connecting, handshaking, established, alerted } = .connecting,
-session: dot.Session = undefined,
+link: union(enum) { connecting, tls: dot.Session, alerted } = .connecting,
 held: stream.Held = .{},
 next_id: u16 = 0,
 unsent: stream.Unsent = .{},
@@ -54,23 +53,26 @@ pub fn open(edge: *Edge, _: *Shared, server: na.Address, port: u16, token: u32) 
 
 pub fn close(sock: *Socket) void {
     const e = sock.edge;
-    if (sock.state == .established and !sock.unsent.owing()) {
+    if (sock.established() and !sock.unsent.owing()) {
         var out: [tls13.overhead + 2]u8 = undefined;
-        const alert = sock.session.alert(&out, .close_notify);
+        const alert = sock.link.tls.alert(&out, .close_notify);
         _ = linux.write(sock.fd, alert.ptr, alert.len);
     }
     sys.close(sock.fd);
-    if (sock.state != .connecting) sock.session.deinit();
+    if (sock.link == .tls) sock.link.tls.deinit();
     sock.unsent.deinit(e.gpa);
     sock.held.deinit(e.work);
 }
 
 pub fn heard(sock: *const Socket) bool {
-    return sock.state != .connecting;
+    return sock.link != .connecting;
 }
 
 pub fn stage(sock: *const Socket) []const u8 {
-    return @tagName(sock.state);
+    return switch (sock.link) {
+        .connecting, .alerted => @tagName(sock.link),
+        .tls => |*s| if (s.established()) "established" else "handshaking",
+    };
 }
 
 pub fn fault(sock: *const Socket) []const u8 {
@@ -92,25 +94,22 @@ pub fn unflush(_: *const Socket, sh: *Shared) void {
 }
 
 pub fn established(sock: *const Socket) bool {
-    return sock.state == .established;
+    return sock.link == .tls and sock.link.tls.established();
 }
 
 pub fn rounds(sock: *const Socket) u32 {
-    return switch (sock.state) {
+    return switch (sock.link) {
         .connecting, .alerted => dial_rounds,
-        .handshaking => dial_rounds - 1,
-        .established => 1,
+        .tls => |*s| if (s.established()) 1 else dial_rounds - 1,
     };
 }
 
-/// AES-128-GCM's safe limit for one key (RFC 8446 §5.5 gives 2^24.5
-/// records). Rather than update the key, the session is left for a new one.
 pub fn spent(sock: *const Socket) bool {
-    return sock.established() and sock.session.write.seq >= 1 << 24;
+    return sock.link == .tls and sock.link.tls.spent();
 }
 
 pub fn ready(sock: *Socket, sh: *Shared, events: u32) !News {
-    if (sock.state == .connecting) return sock.connected();
+    if (sock.link == .connecting) return sock.connected();
     if (sock.unsent.owing() and events & linux.EPOLL.OUT != 0) switch (sock.unsent.flush(sock.edge.gpa, sock.fd)) {
         .owing => {},
         .drained => if (!sock.rewatch(linux.EPOLL.IN)) return .{ .ended = .closed },
@@ -132,7 +131,7 @@ pub fn ready(sock: *Socket, sh: *Shared, events: u32) !News {
             return .{ .ended = .closed };
         },
     };
-    sh.read = sock.session.reader(&sh.rx, got.len);
+    sh.read = sock.link.tls.reader(&sh.rx, got.len);
     return .read;
 }
 
@@ -151,28 +150,29 @@ fn connected(sock: *Socket) !News {
     sys.random.bytes(&entropy);
     defer crypto.secureZero(u8, &entropy);
     var hello: [tls13.header_len + tls13.max_hello]u8 = undefined;
-    sock.session, const bytes = dot.Session.begin(sock.edge.work, &hello, &entropy) catch return .{ .ended = .failed };
-    sock.state = .handshaking;
+    const session, const bytes = dot.Session.begin(sock.edge.work, &hello, &entropy) catch return .{ .ended = .failed };
+    sock.link = .{ .tls = session };
     if (!sock.rewatch(linux.EPOLL.IN) or !try sock.put(bytes)) return .{ .ended = .failed };
     return .nothing;
 }
 
 pub fn next(sock: *Socket, sh: *Shared) !?Event {
     std.debug.assert(sh.out_len == 0);
+    const session = &sock.link.tls;
     while (true) {
-        const ev = (sock.session.next(&sh.read, &sh.out) catch |err| {
+        const ev = (session.next(&sh.read, &sh.out) catch |err| {
             sock.why = @errorName(err);
-            sock.state = .alerted;
-            if (err != error.AlertHeard) _ = sock.put(sock.session.alert(&sh.out, tls13.alert(@errorCast(err)))) catch {};
+            if (err != error.AlertHeard) _ = sock.put(session.alert(&sh.out, tls13.alert(@errorCast(err)))) catch {};
+            session.deinit();
+            sock.link = .alerted;
             return .{ .ended = .failed };
         }) orelse {
-            try sock.held.keep(sock.edge.work, sock.session.leftover(&sh.read));
+            try sock.held.keep(sock.edge.work, session.leftover(&sh.read));
             return null;
         };
         switch (ev) {
             .established => |flight| {
                 std.debug.assert(flight.ptr == &sh.out);
-                sock.state = .established;
                 sh.out_len = flight.len;
                 return .established;
             },
@@ -193,7 +193,7 @@ pub fn query(sock: *Socket, sh: *Shared, wire: []const u8, outstanding: anytype)
     while (outstanding.contains(sock.next_id)) sock.next_id +%= 1;
     const id = sock.next_id;
     sock.next_id +%= 1;
-    sh.out_len += sock.session.query(sh.out[sh.out_len..], wire, id).len;
+    sh.out_len += sock.link.tls.query(sh.out[sh.out_len..], wire, id).len;
     return .{ .sent = id };
 }
 

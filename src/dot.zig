@@ -8,6 +8,7 @@ const tls = crypto.tls;
 const dns = @import("dns.zig");
 const tls13 = @import("tls13.zig");
 const Keys = tls13.Keys;
+const Opened = tls13.Opened;
 
 pub const Error = tls13.Error || error{AlertHeard};
 
@@ -35,12 +36,17 @@ const max_frame = 2 + 512 + 4 + pad_block;
 
 pub const Session = struct {
     gpa: mem.Allocator,
-    handshake: ?*tls13.Handshake,
-    phase: enum { hello, handshake, application } = .hello,
-    read: Keys = undefined,
-    write: Keys = undefined,
+    phase: Phase,
     plain: u32 = 0,
     post: tls13.Framer = .{},
+
+    const Phase = union(enum) {
+        hello: *tls13.Handshake,
+        handshake: Handshaking,
+        application: Pair,
+    };
+    const Handshaking = struct { hs: *tls13.Handshake, keys: Pair };
+    const Pair = struct { read: Keys, write: Keys };
 
     pub fn begin(gpa: mem.Allocator, out: *[tls13.header_len + tls13.max_hello]u8, entropy: *const [tls13.entropy_len]u8) !struct { Session, []const u8 } {
         const h = try gpa.create(tls13.Handshake);
@@ -48,13 +54,33 @@ pub const Session = struct {
         const hello = try h.begin(out[tls13.header_len..], entropy, .{ .alpn = "dot" });
         out[0..tls13.header_len].* = [_]u8{@backingInt(tls.ContentType.handshake)} ++
             tls.int(u16, @backingInt(tls.ProtocolVersion.tls_1_0)) ++ tls.int(u16, @intCast(hello.len));
-        return .{ .{ .gpa = gpa, .handshake = h }, out[0 .. tls13.header_len + hello.len] };
+        return .{ .{ .gpa = gpa, .phase = .{ .hello = h } }, out[0 .. tls13.header_len + hello.len] };
     }
 
     pub fn deinit(s: *Session) void {
-        tls13.Handshake.destroy(&s.handshake, s.gpa);
-        crypto.secureZero(u8, mem.asBytes(&s.read));
-        crypto.secureZero(u8, mem.asBytes(&s.write));
+        switch (s.phase) {
+            .hello => |h| destroy(h, s.gpa),
+            .handshake => |*h| {
+                destroy(h.hs, s.gpa);
+                crypto.secureZero(u8, mem.asBytes(&h.keys));
+            },
+            .application => |*keys| crypto.secureZero(u8, mem.asBytes(keys)),
+        }
+    }
+
+    fn destroy(h: *tls13.Handshake, gpa: mem.Allocator) void {
+        var slot: ?*tls13.Handshake = h;
+        tls13.Handshake.destroy(&slot, gpa);
+    }
+
+    pub fn established(s: *const Session) bool {
+        return s.phase == .application;
+    }
+
+    /// AES-128-GCM's safe limit for one key (RFC 8446 §5.5 gives 2^24.5
+    /// records). Rather than update the key, the session is left for a new one.
+    pub fn spent(s: *const Session) bool {
+        return s.established() and s.phase.application.write.seq >= 1 << 24;
     }
 
     pub fn query(s: *Session, out: []u8, wire: []const u8, id: u16) []u8 {
@@ -63,12 +89,16 @@ pub const Session = struct {
         const padded = dns.pad(frame[2..], wire, pad_block) catch unreachable;
         mem.writeInt(u16, frame[0..2], @intCast(padded.len), .big);
         mem.writeInt(u16, frame[2..4], id, .big);
-        return s.write.seal(out, .application_data, frame[0 .. 2 + padded.len]);
+        return s.phase.application.write.seal(out, .application_data, frame[0 .. 2 + padded.len]);
     }
 
     pub fn alert(s: *Session, out: []u8, what: tls.Alert.Description) []const u8 {
         const body = [_]u8{ @backingInt(if (what == .close_notify) tls.Alert.Level.warning else tls.Alert.Level.fatal), @backingInt(what) };
-        if (s.phase != .hello) return s.write.seal(out, .alert, &body);
+        switch (s.phase) {
+            .hello => {},
+            .handshake => |*h| return h.keys.write.seal(out, .alert, &body),
+            .application => |*keys| return keys.write.seal(out, .alert, &body),
+        }
         out[0..tls13.header_len].* = [_]u8{@backingInt(tls.ContentType.alert)} ++
             tls.int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)) ++ tls.int(u16, body.len);
         @memcpy(out[tls13.header_len..][0..body.len], &body);
@@ -107,52 +137,59 @@ pub const Session = struct {
 
     fn onRecord(s: *Session, record: []u8, rx: *Rx, out: []u8) Error!?Event {
         const kind: tls.ContentType = @fromBackingInt(record[0]);
-        if (s.phase == .hello or kind == .change_cipher_spec) {
-            // RFC 8446 §5: ignored at any point before the peer's Finished.
-            if (kind == .change_cipher_spec) {
-                if (s.phase == .application or record.len != tls13.header_len + 1 or record[tls13.header_len] != 1) return error.UnexpectedMessage;
-                return null;
-            }
-            const body = record[tls13.header_len..];
-            if (body.len > tls.max_ciphertext_inner_record_len) return error.RecordOverflow;
-            return switch (kind) {
-                .alert => heard(body),
-                .handshake => switch (try s.handshake.?.read(body)) {
-                    .more => null,
-                    .handshake => |secrets| blk: {
-                        s.read = .of(&secrets.server);
-                        s.write = .of(&secrets.client);
-                        s.phase = .handshake;
-                        break :blk null;
-                    },
-                    .done => error.UnexpectedMessage,
-                },
-                else => error.UnexpectedMessage,
-            };
+        // RFC 8446 §5: ignored at any point before the peer's Finished.
+        if (kind == .change_cipher_spec) {
+            if (s.phase == .application or record.len != tls13.header_len + 1 or record[tls13.header_len] != 1) return error.UnexpectedMessage;
+            return null;
         }
-        const opened = try s.read.open(record);
-        if (opened.kind == .alert) return heard(opened.data);
-        if (s.phase == .handshake) {
-            if (opened.kind != .handshake) return error.UnexpectedMessage;
-            return switch (try s.handshake.?.read(opened.data)) {
+        return switch (s.phase) {
+            .hello => |h| s.onHello(h, kind, record[tls13.header_len..]),
+            .handshake => |*h| s.onHandshake(h, try h.keys.read.open(record), out),
+            .application => |*keys| s.onApplication(try keys.read.open(record), rx, out),
+        };
+    }
+
+    fn onHello(s: *Session, h: *tls13.Handshake, kind: tls.ContentType, body: []const u8) Error!?Event {
+        if (body.len > tls.max_ciphertext_inner_record_len) return error.RecordOverflow;
+        return switch (kind) {
+            .alert => heard(body),
+            .handshake => switch (try h.read(body)) {
                 .more => null,
-                .handshake => error.UnexpectedMessage,
-                .done => |*done| blk: {
-                    const sealed = s.write.seal(out, .handshake, done.flight());
-                    s.read = .of(&done.application.server);
-                    s.write = .of(&done.application.client);
-                    s.phase = .application;
-                    tls13.Handshake.destroy(&s.handshake, s.gpa);
-                    break :blk .{ .established = sealed };
+                .handshake => |secrets| {
+                    s.phase = .{ .handshake = .{ .hs = h, .keys = .{ .read = .of(&secrets.server), .write = .of(&secrets.client) } } };
+                    return null;
                 },
-            };
-        }
+                .done => error.UnexpectedMessage,
+            },
+            else => error.UnexpectedMessage,
+        };
+    }
+
+    fn onHandshake(s: *Session, h: *Handshaking, opened: Opened, out: []u8) Error!?Event {
+        if (opened.kind == .alert) return heard(opened.data);
+        if (opened.kind != .handshake) return error.UnexpectedMessage;
+        return switch (try h.hs.read(opened.data)) {
+            .more => null,
+            .handshake => error.UnexpectedMessage,
+            .done => |*done| {
+                const sealed = h.keys.write.seal(out, .handshake, done.flight());
+                const keys: Pair = .{ .read = .of(&done.application.server), .write = .of(&done.application.client) };
+                crypto.secureZero(u8, mem.asBytes(&h.keys));
+                destroy(h.hs, s.gpa);
+                s.phase = .{ .application = keys };
+                return .{ .established = sealed };
+            },
+        };
+    }
+
+    fn onApplication(s: *Session, opened: Opened, rx: *Rx, out: []u8) Error!?Event {
         return switch (opened.kind) {
-            .application_data => blk: {
-                if (s.post.head_len != 0) break :blk error.UnexpectedMessage;
+            .alert => heard(opened.data),
+            .application_data => {
+                if (s.post.head_len != 0) return error.UnexpectedMessage;
                 mem.copyForwards(u8, rx.buf[rx.opened..], opened.data);
                 rx.opened += opened.data.len;
-                break :blk null;
+                return null;
             },
             .handshake => s.postHandshake(opened.data, out),
             else => error.UnexpectedMessage,
@@ -177,11 +214,12 @@ pub const Session = struct {
                     if (rest.len != 1) return error.UnexpectedMessage;
                     if (rest[0] > 1) return error.IllegalParameter;
                     s.post.head_len = 0;
-                    s.read = s.read.updated();
+                    const keys = &s.phase.application;
+                    keys.read = keys.read.updated();
                     if (rest[0] == 0) return null;
                     const reply = [_]u8{@backingInt(tls.HandshakeType.key_update)} ++ tls.int(u24, 1) ++ [_]u8{0};
-                    const sealed = s.write.seal(out, .handshake, &reply);
-                    s.write = s.write.updated();
+                    const sealed = keys.write.seal(out, .handshake, &reply);
+                    keys.write = keys.write.updated();
                     return .{ .send = sealed };
                 },
                 else => return error.UnexpectedMessage,
@@ -200,7 +238,7 @@ pub const Session = struct {
 test "a server's key update turns both ways when it asks" {
     const testing = std.testing;
     const secret: tls13.Secret = @splat(1);
-    var s: Session = .{ .gpa = testing.allocator, .handshake = null, .phase = .application, .read = .of(&secret), .write = .of(&secret) };
+    var s: Session = .{ .gpa = testing.allocator, .phase = .{ .application = .{ .read = .of(&secret), .write = .of(&secret) } } };
     var server: Keys = .of(&secret);
     var client: Keys = .of(&secret);
     var buf: [Rx.min_buf]u8 = undefined;
@@ -293,8 +331,8 @@ const Fake = struct {
         const key = tls.hkdfExpandLabel(Hkdf, f.client_handshake, "finished", "", Hmac.key_length);
         const want = tls.hmac(Hmac, &seen.finalResult(), key);
         try testing.expectEqualSlices(u8, &want, opened.data[opened.data.len - want.len ..]);
-        f.server = .of(&f.s.read.secret);
-        f.client = .of(&f.s.write.secret);
+        f.server = .of(&f.s.phase.application.read.secret);
+        f.client = .of(&f.s.phase.application.write.secret);
     }
 
     fn plain(f: *Fake, kind: tls.ContentType, bytes: []const u8) !void {
@@ -374,7 +412,7 @@ const Fake = struct {
     }
 
     fn serverFlight(f: *Fake) !void {
-        const h = f.s.handshake.?;
+        const h = f.s.phase.handshake.hs;
         f.server = .of(&h.traffic.server);
         f.client_handshake = h.traffic.client;
         if (f.smith.boolWeighted(3, 1)) try f.plain(.change_cipher_spec, &.{1});
@@ -469,7 +507,7 @@ test "fuzz: a session reads whatever a server says" {
             const h = try testing.allocator.create(tls13.Handshake);
             h.* = .{ .shares = .{ .x25519 = @splat(2), .p256 = @splat(3), .ml_kem = @splat(4) }, .offer = .{ .alpn = "dot" } };
             h.transcript.update("a hello");
-            var s: Session = .{ .gpa = testing.allocator, .handshake = h };
+            var s: Session = .{ .gpa = testing.allocator, .phase = .{ .hello = h } };
             defer s.deinit();
             const buf = try testing.allocator.alloc(u8, Rx.min_buf);
             defer testing.allocator.free(buf);

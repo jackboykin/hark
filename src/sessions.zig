@@ -498,8 +498,7 @@ test "a write lost while queries leave the handshake moves each query once" {
             .edge = &e,
             .token = 1,
             .fd = pair[0],
-            .state = .established,
-            .session = .{ .gpa = testing.allocator, .handshake = null, .phase = .application, .read = .of(&secret), .write = .of(&secret) },
+            .link = .{ .tls = .{ .gpa = testing.allocator, .phase = .{ .application = .{ .read = .of(&secret), .write = .of(&secret) } } } },
         } },
         .local = here,
         .last_ns = 0,
@@ -554,8 +553,7 @@ test "a handshake establishing under a full allocator leaves the DoT out buffer 
             .edge = &e,
             .token = 1,
             .fd = pair[0],
-            .state = .handshaking,
-            .session = .{ .gpa = e.work, .handshake = h, .phase = .handshake, .read = .of(&secret), .write = .of(&secret) },
+            .link = .{ .tls = .{ .gpa = e.work, .phase = .{ .handshake = .{ .hs = h, .keys = .{ .read = .of(&secret), .write = .of(&secret) } } } } },
         } },
         .local = here,
         .last_ns = e.now_ns,
@@ -606,8 +604,7 @@ test "a spent session keeps its pending to the end while a successor takes the r
             .edge = &e,
             .token = 0,
             .fd = pair[0],
-            .state = .established,
-            .session = .{ .gpa = testing.allocator, .handshake = null, .phase = .application, .read = .of(&secret), .write = .of(&secret) },
+            .link = .{ .tls = .{ .gpa = testing.allocator, .phase = .{ .application = .{ .read = .of(&secret), .write = .of(&secret) } } } },
         } },
         .local = here,
         .last_ns = 0,
@@ -623,7 +620,7 @@ test "a spent session keeps its pending to the end while a successor takes the r
     try testing.expectEqual(0, s.flights.count());
     try testing.expect(try s.carry(.{ .id = 1, .server = server, .need = .datagram, .wire = &wire, .deadline_ns = deadline, .from = .{ .only = here } }) != null);
     s.flush();
-    c.carrier.dot.session.write.seq = 1 << 24;
+    c.carrier.dot.link.tls.phase.application.write.seq = 1 << 24;
     try testing.expect(try s.carry(.{ .id = 2, .server = server, .need = .datagram, .wire = &wire, .deadline_ns = deadline }) != null);
     try testing.expect(mem.findScalar(*Conn, s.conns.items, c) != null);
     try testing.expect(s.find(c.key, .dot) != c);
@@ -658,8 +655,7 @@ test "only a deadline the server was due by judges its session" {
             .edge = &e,
             .token = 0,
             .fd = pair[0],
-            .state = .established,
-            .session = .{ .gpa = testing.allocator, .handshake = null, .phase = .application, .read = .of(&secret), .write = .of(&secret) },
+            .link = .{ .tls = .{ .gpa = testing.allocator, .phase = .{ .application = .{ .read = .of(&secret), .write = .of(&secret) } } } },
         } },
         .local = here,
         .last_ns = 0,

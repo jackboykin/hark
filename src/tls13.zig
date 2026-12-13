@@ -544,7 +544,7 @@ pub const Keys = struct {
     }
 };
 
-const Opened = struct { kind: tls.ContentType, data: []u8 };
+pub const Opened = struct { kind: tls.ContentType, data: []u8 };
 
 pub fn recordLen(bytes: []const u8) Error!?usize {
     if (bytes.len < header_len) return null;
