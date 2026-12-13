@@ -17,6 +17,7 @@
 //! - No import cycle outside the named knots, and no file under src/ but a
 //!   shell file imports one, outside a test.
 //! - Every file under src/ is listed in root.zig, or its tests never run.
+//! - Every file a list here names is there.
 
 const std = @import("std");
 const mem = std.mem;
@@ -74,6 +75,7 @@ const rules = [_]Rule{
     .{ .across = needlessPub },
     .{ .across = cycles },
     .{ .across = listed },
+    .{ .across = named },
 };
 
 const Lint = struct {
@@ -639,6 +641,19 @@ fn listed(l: *Lint) !void {
     }
 }
 
+fn named(l: *Lint) !void {
+    var lists: std.ArrayList([]const u8) = .empty;
+    try lists.appendSlice(l.arena, &shell);
+    for (knots) |knot| try lists.appendSlice(l.arena, knot);
+    for (bans) |ban| try lists.appendSlice(l.arena, ban.exempt);
+    for (lists.items, 0..) |path, i| {
+        if (holds(lists.items[0..i], path)) continue;
+        for (l.files) |f| {
+            if (mem.eql(u8, f.path, path)) break;
+        } else try l.say("lint.zig: names {s}, which is not there", .{path});
+    }
+}
+
 /// Per file, the files of hark's it imports.
 fn imports(arena: Allocator, files: []const File) ![]const []const usize {
     const edges = try arena.alloc([]const usize, files.len);
@@ -803,4 +818,15 @@ test cycles {
 
 test listed {
     try expect(.{ .across = listed }, 1, &.{ .{ "src/root.zig", "test {\n    _ = @import(\"a.zig\");\n}\n" }, .{ "src/a.zig", "" }, .{ "src/b.zig", "" } });
+}
+
+test named {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var all: std.ArrayList([2][]const u8) = .empty;
+    for (shell) |path| try all.append(arena, .{ path, "" });
+    for (knots) |knot| for (knot) |path| if (!holds(&shell, path)) try all.append(arena, .{ path, "" });
+    try expect(.{ .across = named }, 0, all.items);
+    try expect(.{ .across = named }, 1, all.items[1..]);
 }
