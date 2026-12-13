@@ -43,6 +43,14 @@ pub const Key = struct {
         return .init(kind, name.wire, rtype);
     }
 
+    pub fn zone(comptime k: Kind, name: dns.Name) Key {
+        comptime std.debug.assert(Rtype(k) == void);
+        return .of(k, name, zone_rtype);
+    }
+
+    /// Nothing reads it.
+    const zone_rtype: dns.RType = .a;
+
     pub fn shown(k: Key, buf: *[dns.max_dotted_len + 1]u8) []const u8 {
         return if (k.name.len == 0) "" else dns.Name.of(k.name).formatInto(buf);
     }
@@ -228,6 +236,13 @@ pub const Value = union(Kind) {
     ahead: void,
     span: void,
 };
+
+pub fn Rtype(comptime k: Kind) type {
+    return switch (k) {
+        .cut, .ds, .dnskey => void,
+        .addr, .rrset, .stub, .answer, .secure, .exchange, .refresh, .ahead, .span => dns.RType,
+    };
+}
 
 pub fn Payload(comptime k: Kind) type {
     return @FieldType(Value, @tagName(k));

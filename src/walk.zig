@@ -358,7 +358,7 @@ pub fn runCut(g: *Graph, id: CellId) !graph.Step(.cut) {
     const parent_name = name.parent() orelse return .settle(.{ .zone = name }, std.math.maxInt(i64));
     if (!probeable(g, name)) return .fail(unplaced);
     const s = g.cell(id).scratch.cut;
-    const parent = try g.need(id, .cut, parent_name, .a) orelse return .fail(.unreachable_authority);
+    const parent = try g.need(id, .cut, parent_name, {}) orelse return .fail(.unreachable_authority);
     const pc = switch (parent.read()) {
         .pending => return .pending,
         .failed => |why| return .fail(why),
@@ -419,7 +419,7 @@ fn probeable(g: *const Graph, name: dns.Name) bool {
 fn startAt(g: *Graph, qname: dns.Name, from: dns.Name, probe: bool) dns.Name {
     var n = from;
     while (n.parent()) |up| : (n = up) {
-        if (g.holds(Key.of(.cut, n, .a))) return n;
+        if (g.holds(Key.zone(.cut, n))) return n;
         if (probe and n.depth() < qname.depth() and probeable(g, n)) return n;
     }
     return n;
@@ -430,7 +430,7 @@ const Start = union(enum) { pending, none, cut: CellId, failed: Failure };
 pub fn start(g: *Graph, id: CellId, qname: dns.Name, from: dns.Name, slot: *OptionalCellId) !Start {
     if (slot.* == .none) {
         const n = startAt(g, qname, from, true);
-        slot.* = .wrap(try g.demand(id, Key.of(.cut, n, .a), n) orelse return .none);
+        slot.* = .wrap(try g.demand(id, Key.zone(.cut, n), n) orelse return .none);
     }
     while (true) {
         const c = g.cell(slot.*.unwrap().?);
@@ -442,7 +442,7 @@ pub fn start(g: *Graph, id: CellId, qname: dns.Name, from: dns.Name, slot: *Opti
         if (why.name != .unplaced) return .{ .failed = why };
         const n = startAt(g, qname, from, false);
         if (n.eql(c.name)) return .{ .failed = .unreachable_authority };
-        slot.* = .wrap(try g.demand(id, Key.of(.cut, n, .a), n) orelse return .none);
+        slot.* = .wrap(try g.demand(id, Key.zone(.cut, n), n) orelse return .none);
     }
 }
 
@@ -715,7 +715,7 @@ fn absorbReferral(g: *Graph, by: CellId, ref: delegation.Referral, msg: dns.Mess
         server.* = .{ .key = key, .glue = glue.items };
     }
     const cut: model.Value = .{ .cut = .{ .zone = ref.zone_cut, .servers = servers, .placed_until_ns = placed } };
-    try g.publish(Key.of(.cut, ref.zone_cut, .a), ref.zone_cut, by, cut, expires);
+    try g.publish(Key.zone(.cut, ref.zone_cut), ref.zone_cut, by, cut, expires);
     if (g.cfg.trust_anchors != null) {
         if (try trust.referralDs(g, msg, zone, ref.zone_cut)) |ds| try g.publish(Key.of(.rrset, ref.zone_cut, .ds), ref.zone_cut, by, .{ .rrset = ds }, replyExpiry(ds));
         if (try trust.signedDown(g, ref.zone_cut)) try g.fetchKeys(ref.zone_cut);
@@ -1107,7 +1107,7 @@ fn gatherServers(g: *Graph, id: CellId, a: *Ask) !enum { pending, none, stopped,
     if (told(g, zone)) |servers| {
         for (servers) |h| a.hold(&found, .fromAddress(h));
     } else {
-        const held = try g.need(id, .cut, zone, .a) orelse return .none;
+        const held = try g.need(id, .cut, zone, {}) orelse return .none;
         const cut = switch (held.read()) {
             .pending => return .pending,
             .fact => |cut| cut,

@@ -628,7 +628,7 @@ test "the cap holds by eviction and admission" {
     var names: [64][5]u8 = undefined;
     for (&names, 0..) |*buf, i| {
         const zone: dns.Name = .of(try std.mem.print(buf, "{c}k{d}\x00", .{ @as(u8, if (i < 10) 2 else 3), i }));
-        const blob = try s.build(.of(.cut, zone, .a), .{ .cut = .{ .zone = zone } }, 10);
+        const blob = try s.build(.zone(.cut, zone), .{ .cut = .{ .zone = zone } }, 10);
         s.put(blob) catch |err| {
             try testing.expectEqual(error.Refused, err);
             try s.put(blob);
@@ -638,7 +638,7 @@ test "the cap holds by eviction and admission" {
     try testing.expect(s.evictions > 0);
     try testing.expect(s.unadmitted > 0);
     const zone: dns.Name = .lit("again");
-    const key: Key = .of(.cut, zone, .a);
+    const key: Key = .zone(.cut, zone);
     const again = try s.build(key, .{ .cut = .{ .zone = zone } }, 10);
     try testing.expectError(error.Refused, s.put(again));
     try s.put(again);
@@ -652,7 +652,7 @@ test "the cap holds by eviction and admission" {
         const n = try std.mem.print(buf[1..], "f{d}\x00", .{fill});
         buf[0] = @intCast(n.len - 1);
         const fzone: dns.Name = .of(buf[0 .. n.len + 1]);
-        try s.put(try s.build(.of(.cut, fzone, .a), .{ .cut = .{ .zone = fzone } }, 10));
+        try s.put(try s.build(.zone(.cut, fzone), .{ .cut = .{ .zone = fzone } }, 10));
     }
     s.cap = s.held;
 
@@ -683,7 +683,7 @@ test "a store on a share evicts for all it holds but what only others read" {
     var names: [64][5]u8 = undefined;
     for (&names, &read, 0..) |*buf, *r, i| {
         const zone: dns.Name = .of(try std.mem.print(buf, "{c}k{d}\x00", .{ @as(u8, if (i < 10) 2 else 3), i }));
-        const blob = try s.build(.of(.cut, zone, .a), .{ .cut = .{ .zone = zone } }, 10);
+        const blob = try s.build(.zone(.cut, zone), .{ .cut = .{ .zone = zone } }, 10);
         r.* = blob.ref();
         s.put(blob) catch {
             try s.put(blob);
@@ -715,7 +715,7 @@ test "a replaced version leaves as one evicted" {
     defer w.store.deinit();
     w.store.on_evict = Watched.evicted;
     const zone: dns.Name = .lit("x");
-    const key: Key = .of(.cut, zone, .a);
+    const key: Key = .zone(.cut, zone);
     const first = try w.store.build(key, .{ .cut = .{ .zone = zone } }, 10);
     try w.store.put(first);
     try testing.expectEqual(0, w.n);

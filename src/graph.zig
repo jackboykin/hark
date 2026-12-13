@@ -466,7 +466,7 @@ pub const Graph = struct {
         const forgoes = if (g.chaosAt(.memo)) |ch| try ch.choose(.memo, ch.named(.memo, 0), 2, .none) == 1 else false;
         if (cfg.trust_anchors != null and !forgoes) g.verify_memo = try .init(gpa);
         // The root cut is an axiom; `runCut` re-derives it if evicted.
-        _ = try g.fact(.of(.cut, .root, .a), .{ .cut = .{ .zone = .root } }, std.math.maxInt(i64));
+        _ = try g.fact(.zone(.cut, .root), .{ .cut = .{ .zone = .root } }, std.math.maxInt(i64));
         return g;
     }
 
@@ -905,8 +905,8 @@ pub const Graph = struct {
     /// The input `by` holds under the key, else a new demand. Only for keys
     /// derived from facts read, so every run finds the same cell. Null on a
     /// cycle, or on new work for an orphan.
-    pub fn need(g: *Graph, by: CellId, comptime k: Kind, name: dns.Name, rtype: dns.RType) !?Input(k) {
-        const key = Key.of(k, name, rtype);
+    pub fn need(g: *Graph, by: CellId, comptime k: Kind, name: dns.Name, rtype: model.Rtype(k)) !?Input(k) {
+        const key: Key = if (model.Rtype(k) == void) .zone(k, name) else .of(k, name, rtype);
         return .of(g, g.input(by, key) orelse try g.demand(by, key, name) orelse return null);
     }
 
@@ -1791,7 +1791,7 @@ test "an evicted root cut is re-derived, not walked" {
     var q: Quiet = .{};
     var g = try q.graph(.{ .root_hints = &.{} });
     defer g.deinit();
-    const root_cut: Key = .of(.cut, .root, .a);
+    const root_cut: Key = .zone(.cut, .root);
     g.store.drop(g.store.any(root_cut).?);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1870,7 +1870,7 @@ test "a recalled chain holds an earlier hop a later denial read evicts" {
     const until = q.now + 3600 * std.time.ns_per_s;
 
     // With the store empty, the alias is the first the clock hand reaches.
-    g.store.drop(g.store.any(.of(.cut, .root, .a)).?);
+    g.store.drop(g.store.any(.zone(.cut, .root)).?);
 
     const cname: dns.ResourceRecord = .fixture(.{ .name = www, .rtype = .cname, .rclass = .in, .ttl = 3600, .rdata = .{ .cname = target } });
     const alias = (try g.fact(.of(.rrset, www, .a), .{ .rrset = .{ .kind = .alias, .answers = &.{cname}, .target = target, .zone = zone, .stored_ns = q.now, .ttl = 3600 } }, until)).?;

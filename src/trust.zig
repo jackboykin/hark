@@ -116,7 +116,7 @@ pub fn runDs(g: *Graph, id: CellId) !Step(.ds) {
         .failed => |why| return .fail(why),
         .cut => |cid| g.cell(cid).read(.cut).fact.zone,
     };
-    const parent_keys = try g.need(id, .dnskey, parent_zone, .a) orelse return .fail(.unreachable_authority);
+    const parent_keys = try g.need(id, .dnskey, parent_zone, {}) orelse return .fail(.unreachable_authority);
     switch (switch (parent_keys.read()) {
         .pending => return .pending,
         .failed => |why| return .fail(why),
@@ -162,7 +162,7 @@ fn judgeDs(g: *Graph, id: CellId, zone: dns.Name, rs: graph.Input(.rrset)) !Judg
             .yxdomain => null,
         } orelse return .{ .fault = .bogus };
         if (!proof.isProperAncestor(signer, zone)) return .{ .fault = .bogus };
-        const keys = try g.need(id, .dnskey, signer, .a) orelse return .{ .fault = .{ .input = .unreachable_authority } };
+        const keys = try g.need(id, .dnskey, signer, {}) orelse return .{ .fault = .{ .input = .unreachable_authority } };
         const status = switch (keys.read()) {
             .pending => return .{ .step = .pending },
             .failed => |why| return .{ .fault = .{ .input = why } },
@@ -214,8 +214,8 @@ pub fn runAhead(g: *Graph, id: CellId) !Step(.ahead) {
     const name = g.cell(id).name;
     const done: Step(.ahead) = .settle({}, g.now());
     const judge_id = switch (g.cell(id).key.rtype) {
-        .dnskey => (try g.need(id, .dnskey, name, .a) orelse return done).id,
-        .ds => (try g.need(id, .ds, name, .a) orelse return done).id,
+        .dnskey => (try g.need(id, .dnskey, name, {}) orelse return done).id,
+        .ds => (try g.need(id, .ds, name, {}) orelse return done).id,
         else => (try needSecure(g, id, s.rrset.unwrap() orelse return done) orelse return done).id,
     };
     return if (g.cell(judge_id).settled()) done else .pending;
@@ -224,7 +224,7 @@ pub fn runAhead(g: *Graph, id: CellId) !Step(.ahead) {
 pub fn signedDown(g: *Graph, zone: dns.Name) !bool {
     var z = zone;
     while (true) {
-        if (try g.peek(model.Key.of(.ds, z, .a))) |f| return f.value.ds.status == .secure;
+        if (try g.peek(model.Key.zone(.ds, z))) |f| return f.value.ds.status == .secure;
         if (z.isRoot()) return true;
         const ds = try g.peek(model.Key.of(.rrset, z, .ds)) orelse return false;
         if (ds.value.rrset.kind != .answer or !dnssec.anySupportedDs(ds.value.rrset.answers)) return false;
@@ -236,7 +236,7 @@ pub fn signedDown(g: *Graph, zone: dns.Name) !bool {
 
 pub fn runDnskey(g: *Graph, id: CellId) !Step(.dnskey) {
     const zone = g.cell(id).name;
-    const dc = try g.need(id, .ds, zone, .a) orelse return .fail(.unreachable_authority);
+    const dc = try g.need(id, .ds, zone, {}) orelse return .fail(.unreachable_authority);
     // Looks redundant with the need below, but this one runs before the
     // DS settles: a zone likely to be signed gets its keys fetched alongside.
     if (try signedDown(g, zone)) _ = try g.need(id, .rrset, zone, .dnskey);
@@ -297,7 +297,7 @@ pub fn runSecure(g: *Graph, id: CellId) !Step(.secure) {
     const s = g.cell(id).scratch.secure;
     const t = g.cell(s.target);
     const zone = t.read(.rrset).fact.zone;
-    const zd = try g.need(id, .ds, zone, .a) orelse return .fail(.unreachable_authority);
+    const zd = try g.need(id, .ds, zone, {}) orelse return .fail(.unreachable_authority);
     const zone_ds = switch (zd.read()) {
         .pending => return .pending,
         .failed => |why| return .fail(why),
@@ -343,7 +343,7 @@ fn judge(g: *Graph, id: CellId, s: *SecureScratch, t: *const graph.Cell, zd: *co
         var it: Claims = .{ .r = r, .qtype = qtype };
         while (it.next()) |c| {
             const signer = signerOf(r, c, within, no_bound) orelse continue;
-            const key = model.Key.of(.dnskey, signer, .a);
+            const key = model.Key.zone(.dnskey, signer);
             if (!g.holds(key) and g.indexed(key) == null) try g.fetchKeys(signer);
         }
     }
@@ -359,7 +359,7 @@ fn judge(g: *Graph, id: CellId, s: *SecureScratch, t: *const graph.Cell, zd: *co
             },
             .rrset, .proof, .denial => {
                 const signer = signerOf(r, c, within, s.below) orelse break :f .bogus;
-                const kc = try g.need(id, .dnskey, signer, .a) orelse break :f .{ .input = .unreachable_authority };
+                const kc = try g.need(id, .dnskey, signer, {}) orelse break :f .{ .input = .unreachable_authority };
                 const keys = switch (kc.read()) {
                     .pending => {
                         s.next = c.slot;
@@ -545,7 +545,7 @@ fn probe(g: *Graph, id: CellId, above: dns.Name, deepest: dns.Name) !union(enum)
     var depth = above.depth() + 1;
     while (depth <= deepest.depth()) : (depth += 1) {
         const candidate = deepest.ancestor(depth);
-        const ds = try g.need(id, .ds, candidate, .a) orelse return .{ .stopped = .unreachable_authority };
+        const ds = try g.need(id, .ds, candidate, {}) orelse return .{ .stopped = .unreachable_authority };
         switch (ds.read()) {
             .pending => return .pending,
             .failed => |why| if (why.cause() == .asker) return .{ .stopped = why },
