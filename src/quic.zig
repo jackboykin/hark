@@ -618,11 +618,10 @@ fn closeFor(err: Closing) Close {
 
 pub const Conn = struct {
     gpa: Allocator,
-    hs: ?*tls13.Handshake,
     hello: []u8,
     finished: [2 * 64]u8 = undefined,
     spaces: [3]Space = .{ .{}, .{}, .{} },
-    phase: enum { hello, handshake, established, confirmed } = .hello,
+    phase: union(enum) { hello: *tls13.Handshake, handshake: *tls13.Handshake, established, confirmed },
     odcid: Cid,
     dcid: Cid,
     server_scid: ?Cid = null,
@@ -688,7 +687,7 @@ pub const Conn = struct {
         const hello = try h.begin(&out, entropy[8..], .{ .alpn = alpn, .quic = ourParams(&params) });
         const owned = try gpa.dupe(u8, hello);
         errdefer gpa.free(owned);
-        var c: Conn = .{ .gpa = gpa, .hs = h, .hello = owned, .odcid = .of(entropy[0..8]), .dcid = .of(entropy[0..8]), .idle_from_ns = now };
+        var c: Conn = .{ .gpa = gpa, .phase = .{ .hello = h }, .hello = owned, .odcid = .of(entropy[0..8]), .dcid = .of(entropy[0..8]), .idle_from_ns = now };
         const sizes = [3]usize{ 16, 16, 128 };
         for (&c.spaces, sizes) |*s, n| s.sent = try gpa.alloc(Sent, n);
         const keys = initialKeys(c.dcid.slice());
@@ -700,7 +699,7 @@ pub const Conn = struct {
 
     pub fn deinit(c: *Conn) void {
         const gpa = c.gpa;
-        tls13.Handshake.destroy(&c.hs, gpa);
+        c.dropHandshake();
         gpa.free(c.hello);
         gpa.free(c.token);
         for (&c.spaces) |*s| {
@@ -714,6 +713,13 @@ pub const Conn = struct {
         for (c.streams.items) |o| if (o) |st| c.freeStream(st);
         c.streams.deinit(gpa);
         c.events.deinit(gpa);
+    }
+
+    fn dropHandshake(c: *Conn) void {
+        switch (c.phase) {
+            .hello, .handshake => |h| h.destroy(c.gpa),
+            .established, .confirmed => {},
+        }
     }
 
     pub fn established(c: *const Conn) bool {
@@ -1213,14 +1219,17 @@ pub const Conn = struct {
         };
         if (level != expected) return error.ProtocolViolation;
         if (level == .application) return c.postHandshake(bytes);
-        const h = c.hs.?;
+        const h = switch (c.phase) {
+            .hello, .handshake => |h| h,
+            .established, .confirmed => unreachable,
+        };
         switch (try h.read(bytes)) {
             .more => {},
             .handshake => |secrets| {
                 const s = c.space(.handshake);
                 s.tx = .of(&secrets.client);
                 s.rx = .of(&secrets.server);
-                c.phase = .handshake;
+                c.phase = .{ .handshake = h };
             },
             .done => |*done| {
                 try c.adopt(try Params.read(h.peerParams()));
@@ -1232,8 +1241,8 @@ pub const Conn = struct {
                 const rx: Keys = .of(&done.application.server);
                 s.rx = rx;
                 c.next_rx = rx.updated();
+                c.dropHandshake();
                 c.phase = .established;
-                tls13.Handshake.destroy(&c.hs, c.gpa);
                 try c.emit(.established);
             },
         }
@@ -2016,7 +2025,7 @@ test "RFC 9001 A.3: the server's Initial moves the handshake on and is acknowled
     try testing.expectEqualSlices(u8, &sample_dcid, c.dcid.slice());
     try c.input(&packet, std.time.ns_per_ms, &delivered);
     try testing.expectEqual(null, c.next());
-    try testing.expectEqual(.handshake, c.phase);
+    try testing.expect(c.phase == .handshake);
     try testing.expectEqualSlices(u8, &hex("f067a5502a4262b5"), c.dcid.slice());
     try testing.expectEqual(std.time.ns_per_ms, c.smoothed_rtt);
     const d = c.output(&buf, std.time.ns_per_ms).?;
@@ -2039,8 +2048,8 @@ test "RFC 9001 5.4.2: a coalesced PING pads for its header protection sample" {
     c.space(.application).tx = app_tx;
     c.space(.application).rx = app_rx;
     c.next_rx = app_rx.updated();
+    c.dropHandshake();
     c.phase = .established;
-    tls13.Handshake.destroy(&c.hs, c.gpa);
 
     var buf: [max_datagram]u8 = undefined;
     try testing.expect(c.output(&buf, 0) != null);
@@ -2084,11 +2093,11 @@ fn testConfirmed() !Conn {
     c.space(.application).tx = .of(&@as(Secret, @splat(3)));
     c.space(.application).rx = app_rx;
     c.next_rx = app_rx.updated();
+    c.dropHandshake();
     c.phase = .confirmed;
     c.peer.max_streams = 10;
     c.peer.max_data = 4096;
     c.peer.stream_data = 4096;
-    tls13.Handshake.destroy(&c.hs, c.gpa);
     return c;
 }
 

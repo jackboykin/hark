@@ -59,18 +59,13 @@ pub const Session = struct {
 
     pub fn deinit(s: *Session) void {
         switch (s.phase) {
-            .hello => |h| destroy(h, s.gpa),
+            .hello => |h| h.destroy(s.gpa),
             .handshake => |*h| {
-                destroy(h.hs, s.gpa);
+                h.hs.destroy(s.gpa);
                 crypto.secureZero(u8, mem.asBytes(&h.keys));
             },
             .application => |*keys| crypto.secureZero(u8, mem.asBytes(keys)),
         }
-    }
-
-    fn destroy(h: *tls13.Handshake, gpa: mem.Allocator) void {
-        var slot: ?*tls13.Handshake = h;
-        tls13.Handshake.destroy(&slot, gpa);
     }
 
     pub fn established(s: *const Session) bool {
@@ -175,7 +170,7 @@ pub const Session = struct {
                 const sealed = h.keys.write.seal(out, .handshake, done.flight());
                 const keys: Pair = .{ .read = .of(&done.application.server), .write = .of(&done.application.client) };
                 crypto.secureZero(u8, mem.asBytes(&h.keys));
-                destroy(h.hs, s.gpa);
+                h.hs.destroy(s.gpa);
                 s.phase = .{ .application = keys };
                 return .{ .established = sealed };
             },
