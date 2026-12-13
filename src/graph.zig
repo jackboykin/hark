@@ -228,19 +228,17 @@ const ExchangeScratch = struct {
 pub const Scratch = union(enum) {
     none,
     cut: *walk.CutScratch,
-    addr: *walk.AddrScratch,
     rrset: *walk.RrsetScratch,
     stub: *stub.Scratch,
     answer: *walk.AnswerScratch,
     ds: *trust.DsScratch,
-    dnskey: *trust.DnskeyScratch,
     secure: *trust.SecureScratch,
     exchange: *ExchangeScratch,
     ahead: *trust.AheadScratch,
 
     fn init(kind: Kind, arena: Allocator) !Scratch {
         return switch (kind) {
-            .exchange => .none,
+            .exchange, .dnskey, .addr => .none,
             .refresh => init(.answer, arena),
             .span => unreachable,
             inline else => |k| blk: {
@@ -275,6 +273,22 @@ pub fn Step(comptime k: Kind) type {
         /// Takes `blob`'s reference.
         pub fn adopt(blob: *store.Blob) @This() {
             return .{ .adopted = blob };
+        }
+    };
+}
+
+pub fn Input(comptime k: Kind) type {
+    return struct {
+        id: CellId,
+        cell: *Cell,
+
+        pub fn read(i: @This()) Cell.Read(model.Payload(k)) {
+            return i.cell.read(k);
+        }
+
+        pub fn of(g: *Graph, id: CellId) @This() {
+            std.debug.assert(g.cell(id).key.kind == k);
+            return .{ .id = id, .cell = g.cell(id) };
         }
     };
 }
@@ -870,15 +884,40 @@ pub const Graph = struct {
 
     /// Takes the cell, not its id: `free` has already emptied its slot.
     fn unpinAll(g: *Graph, by: *Cell) void {
-        while (by.inputs.popFirst()) |n| {
-            const p = Pin.ofInput(n);
-            const on = p.on;
-            const c = g.cell(on);
-            c.waiters.remove(&p.waiter);
-            if (!by.orphan) c.backers -= 1;
-            g.work.destroy(p);
-            g.release(on);
-        }
+        while (by.inputs.popFirst()) |n| g.unpin(by, Pin.ofInput(n));
+    }
+
+    fn unpin(g: *Graph, by: *const Cell, p: *Pin) void {
+        const on = p.on;
+        const c = g.cell(on);
+        c.waiters.remove(&p.waiter);
+        if (!by.orphan) c.backers -= 1;
+        g.work.destroy(p);
+        g.release(on);
+    }
+
+    pub fn input(g: *Graph, by: CellId, key: Key) ?CellId {
+        var it = g.cell(by).inputIds();
+        while (it.next()) |i| if (g.cell(i).key.eql(key)) return i;
+        return null;
+    }
+
+    /// The input `by` holds under the key, else a new demand. Only for keys
+    /// derived from facts read, so every run finds the same cell. Null on a
+    /// cycle, or on new work for an orphan.
+    pub fn need(g: *Graph, by: CellId, comptime k: Kind, name: dns.Name, rtype: dns.RType) !?Input(k) {
+        const key = Key.of(k, name, rtype);
+        return .of(g, g.input(by, key) orelse try g.demand(by, key, name) orelse return null);
+    }
+
+    pub fn drop(g: *Graph, by: CellId, id: CellId) void {
+        const b = g.cell(by);
+        var it = b.inputs.first;
+        const n = while (it) |n| : (it = n.next) {
+            if (Pin.ofInput(n).on == id) break n;
+        } else unreachable;
+        b.inputs.remove(n);
+        g.unpin(b, Pin.ofInput(n));
     }
 
     fn release(g: *Graph, id: CellId) void {
@@ -1345,7 +1384,7 @@ pub const Graph = struct {
         return switch (c.scratch) {
             .answer => |a| a.budget,
             .ahead => |k| k.budget,
-            .none, .cut, .addr, .rrset, .stub, .ds, .dnskey, .secure, .exchange => null,
+            .none, .cut, .rrset, .stub, .ds, .secure, .exchange => null,
         };
     }
 
@@ -1551,9 +1590,9 @@ pub const Graph = struct {
     pub fn exchange(g: *Graph, by: CellId, server: na.AddressKey, q: Query, uncapped: bool) !?Sent {
         const qname = q.name;
         const qtype = q.qtype;
-        const need = q.need;
+        const transport = q.need;
         const case = q.case;
-        std.debug.assert(case == .random or need == .stream);
+        std.debug.assert(case == .random or transport == .stream);
         // The run's payer may spend itself mid-run while another waiter still has
         // room: the shared work goes on at that one's cost.
         if (g.limit(g.payer) != null) g.payer = try g.payerOf(by) orelse g.payer;
@@ -1575,18 +1614,18 @@ pub const Graph = struct {
         const state = if (est) |s| s.* else ns_rtt.RttState.unknown;
         const patience: i64 = 1 + @as(i64, @intCast(try g.decide(.rto, g.cell(by).key, 4)));
         const addr = server.toAddress();
-        const rounds = g.edge.quote(server, need).rounds;
+        const rounds = g.edge.quote(server, transport).rounds;
         // Silent past the capped wait is silent, however long this send waits.
         const owed_at = g.now() + patience * state.timeout(false, rounds) * std.time.ns_per_ms;
         const timeout_at = g.now() + patience * state.timeout(uncapped, rounds) * std.time.ns_per_ms;
         const deadline_ns = @min(budget.deadline_ns, timeout_at);
         const cut_short = budget.deadline_ns <= owed_at;
-        sc.* = .{ .id = qid, .sent = query.spelled, .qtype = qtype, .server = addr, .need = need, .case = case, .cookie = offer.sent, .sent_ns = g.now(), .cut_short = cut_short, .outcome = outcome };
+        sc.* = .{ .id = qid, .sent = query.spelled, .qtype = qtype, .server = addr, .need = transport, .case = case, .cookie = offer.sent, .sent_ns = g.now(), .cut_short = cut_short, .outcome = outcome };
         g.cell(id).scratch = .{ .exchange = sc };
         const left = try g.edge.send(.{
             .id = id,
             .server = addr,
-            .need = need,
+            .need = transport,
             .wire = query.wire,
             .deadline_ns = deadline_ns,
             .cut_short = cut_short,
@@ -1598,7 +1637,7 @@ pub const Graph = struct {
         g.cell(id).holds += 1;
         g.flights += 1;
         if (est) |s| s.sent(@divTrunc(deadline_ns, std.time.ns_per_ms) + 1);
-        if (need == .datagram) g.stats.resolver.exchanges.datagram += 1 else g.stats.resolver.exchanges.stream += 1;
+        if (transport == .datagram) g.stats.resolver.exchanges.datagram += 1 else g.stats.resolver.exchanges.stream += 1;
         return .{ .id = id, .est = state, .rounds = rounds, .exposure = left.exposure };
     }
 };

@@ -24,23 +24,15 @@ const Chain = model.Chain;
 
 pub const DsScratch = struct {
     parent: OptionalCellId = .none,
-    keys: OptionalCellId = .none,
-    rrset: OptionalCellId = .none,
-    signer: OptionalCellId = .none,
     fault: ?Fault = null,
-    probe: Probe = .{},
 };
-pub const DnskeyScratch = struct { ds: OptionalCellId = .none, rrset: OptionalCellId = .none };
 pub const AheadScratch = struct {
     budget: *graph.Budget = undefined,
     rrset: OptionalCellId = .none,
-    judge: OptionalCellId = .none,
 };
 pub const SecureScratch = struct {
     target: CellId = 0,
     target_gen: u32 = 0,
-    zone_ds: OptionalCellId = .none,
-    key: OptionalCellId = .none,
     fetched: bool = false,
     status: Proof = .secure,
     next: u8 = 0,
@@ -53,7 +45,6 @@ pub const SecureScratch = struct {
     proved: [max_proof_claims]u8 = @splat(unproved),
     proved_until: [max_proof_claims]i64 = @splat(std.math.maxInt(i64)),
     fault: ?Fault = null,
-    probe: Probe = .{},
 };
 
 const no_bound = std.math.maxInt(u8);
@@ -61,15 +52,13 @@ const unproved = std.math.maxInt(u8);
 
 const Fault = union(enum) {
     bogus,
-    input: CellId,
-    unreachable_authority,
+    input: Failure,
     no_cut,
 
-    fn failure(f: Fault, g: *Graph) ?Failure {
+    fn failure(f: Fault) ?Failure {
         return switch (f) {
             .bogus => null,
-            .input => |i| g.cell(i).failure().?,
-            .unreachable_authority => .unreachable_authority,
+            .input => |why| why,
             .no_cut => no_cut,
         };
     }
@@ -127,10 +116,8 @@ pub fn runDs(g: *Graph, id: CellId) !Step(.ds) {
         .failed => |why| return .fail(why),
         .cut => |cid| g.cell(cid).read(.cut).fact.zone,
     };
-    if (s.keys == .none) s.keys = .wrap(try g.demand(id, model.Key.of(.dnskey, parent_zone, .a), parent_zone) orelse
-        return .fail(.unreachable_authority));
-    const parent_keys = g.cell(s.keys.unwrap().?);
-    switch (switch (parent_keys.read(.dnskey)) {
+    const parent_keys = try g.need(id, .dnskey, parent_zone, .a) orelse return .fail(.unreachable_authority);
+    switch (switch (parent_keys.read()) {
         .pending => return .pending,
         .failed => |why| return .fail(why),
         .fact => |keys| keys.status,
@@ -138,48 +125,35 @@ pub fn runDs(g: *Graph, id: CellId) !Step(.ds) {
         // `absent`: the walked parent is no zone, so a zone above it signs
         // this DS. `judgeDs` finds which.
         .secure, .absent => {},
-        .insecure => return .settle(.{ .status = .insecure }, parent_keys.expires()),
+        .insecure => return .settle(.{ .status = .insecure }, parent_keys.cell.expires()),
     }
-    if (s.rrset == .none) s.rrset = .wrap(try g.demand(id, model.Key.of(.rrset, zone, .ds), zone) orelse
-        return .fail(.unreachable_authority));
-    const rs = g.cell(s.rrset.unwrap().?);
-    if (!rs.settled()) return .pending;
-    if (s.fault == null) switch (judgeDs(g, id, s, zone, rs) catch |err| return spent(.ds, g, err)) {
+    const rs = try g.need(id, .rrset, zone, .ds) orelse return .fail(.unreachable_authority);
+    if (!rs.cell.settled()) return .pending;
+    if (s.fault == null) switch (judgeDs(g, id, zone, rs) catch |err| return spent(.ds, g, err)) {
         .step => |step| return step,
         .fault => |f| s.fault = f,
     };
-    return switch (try s.probe.run(g, id, parent_zone, parent_name)) {
+    return switch (try probe(g, id, parent_zone, parent_name)) {
         .pending => .pending,
         .stopped => |why| .fail(why),
         .insecure => |until| {
-            g.keep(s.rrset.unwrap().?);
+            g.keep(rs.id);
             return .settle(.{ .status = .insecure }, until);
         },
         // Remembered: otherwise every probe below judges this zone again,
         // doubling per label.
-        .none => if (s.fault.?.failure(g)) |why| .failRemembered(why) else failChain(.ds, g, id, s.rrset.unwrap().?),
+        .none => if (s.fault.?.failure()) |why| .failRemembered(why) else failChain(.ds, g, id, rs.id),
     };
 }
 
-fn judgeDs(g: *Graph, id: CellId, s: *DsScratch, zone: dns.Name, rs: *const graph.Cell) !Judged(.ds) {
-    const r = switch (rs.read(.rrset)) {
+fn judgeDs(g: *Graph, id: CellId, zone: dns.Name, rs: graph.Input(.rrset)) !Judged(.ds) {
+    const r = switch (rs.read()) {
         .pending => unreachable,
-        .failed => return .{ .fault = .{ .input = s.rrset.unwrap().? } },
+        .failed => |why| return .{ .fault = .{ .input = why } },
         .fact => |r| r,
     };
+    var below: usize = no_bound;
     const keys = while (true) {
-        var below: usize = no_bound;
-        if (s.signer.unwrap()) |kid| {
-            const keys = g.cell(kid);
-            const status = switch (keys.read(.dnskey)) {
-                .pending => return .{ .step = .pending },
-                .failed => return .{ .fault = .{ .input = kid } },
-                .fact => |k| k.status,
-            };
-            // A signer proven no zone holds nothing: retry with the next one up.
-            if (r.kind != .answer or status != .absent) break keys;
-            below = keys.name.depth();
-        }
         const signer = switch (r.kind) {
             .answer => dnssec.signerBelow(r.answers, zone, .ds, below),
             .nodata, .nxdomain => proof.denialZone(r.authorities, zone),
@@ -188,29 +162,36 @@ fn judgeDs(g: *Graph, id: CellId, s: *DsScratch, zone: dns.Name, rs: *const grap
             .yxdomain => null,
         } orelse return .{ .fault = .bogus };
         if (!proof.isProperAncestor(signer, zone)) return .{ .fault = .bogus };
-        s.signer = .wrap(try g.demand(id, model.Key.of(.dnskey, signer, .a), signer) orelse
-            return .{ .fault = .unreachable_authority });
+        const keys = try g.need(id, .dnskey, signer, .a) orelse return .{ .fault = .{ .input = .unreachable_authority } };
+        const status = switch (keys.read()) {
+            .pending => return .{ .step = .pending },
+            .failed => |why| return .{ .fault = .{ .input = why } },
+            .fact => |k| k.status,
+        };
+        // A signer proven no zone holds nothing: retry with the next one up.
+        if (r.kind != .answer or status != .absent) break keys;
+        below = signer.depth();
     };
-    const signer = keys.name;
+    const signer = keys.cell.name;
     const budget = &g.payer.validation;
     const now = g.wallNow();
     switch (r.kind) {
         .answer => {
-            const sig = (try dnssec.validateRrset(g.scratch.allocator(), r.answers, zone, .ds, false, keys.read(.dnskey).fact.records, .{ .now = now, .budget = budget, .memo = &g.verify_memo }) orelse
+            const sig = (try dnssec.validateRrset(g.scratch.allocator(), r.answers, zone, .ds, false, keys.read().fact.records, .{ .now = now, .budget = budget, .memo = &g.verify_memo }) orelse
                 return .{ .fault = .bogus }).sig;
-            g.authenticUntil(s.rrset.unwrap().?, capExpiry(g, .of(sig, now), r.stored_ns));
+            g.authenticUntil(rs.id, capExpiry(g, .of(sig, now), r.stored_ns));
             const status: Proof = if (dnssec.anySupportedDs(r.answers)) .secure else .insecure;
-            g.keep(s.rrset.unwrap().?);
-            return .{ .step = .settle(.{ .status = status, .records = r.answers }, @min(rs.expires(), keys.expires())) };
+            g.keep(rs.id);
+            return .{ .step = .settle(.{ .status = status, .records = r.answers }, @min(rs.cell.expires(), keys.cell.expires())) };
         },
         .nodata, .nxdomain => {
             for (r.authorities) |rr| if ((rr.rtype == .nsec or rr.rtype == .nsec3) and !rr.name.isSubdomainOf(signer))
                 return .{ .fault = .bogus };
-            const verified = try dnssec.verifyAuthorityProofSigs(g.scratch.allocator(), r.authorities, keys.read(.dnskey).fact.records, .{ .now = now, .budget = budget, .memo = &g.verify_memo }) orelse
+            const verified = try dnssec.verifyAuthorityProofSigs(g.scratch.allocator(), r.authorities, keys.read().fact.records, .{ .now = now, .budget = budget, .memo = &g.verify_memo }) orelse
                 return .{ .fault = .bogus };
             const cap_until = capExpiry(g, verified.cap, r.stored_ns);
-            g.authenticUntil(s.rrset.unwrap().?, cap_until);
-            const until = @min(rs.expires(), keys.expires());
+            g.authenticUntil(rs.id, cap_until);
+            const until = @min(rs.cell.expires(), keys.cell.expires());
             const proven = try g.scratch.allocator().alloc(i64, verified.rrs.len);
             @memset(proven, cap_until);
             const shown: ?Chain = switch (try proof.classifyDelegation(verified.rrs, zone, signer, budget)) {
@@ -220,8 +201,8 @@ fn judgeDs(g: *Graph, id: CellId, s: *DsScratch, zone: dns.Name, rs: *const grap
                 .bogus => null,
             };
             const ds = shown orelse return .{ .step = .fail(no_cut) };
-            try denial.absorb(g, signer, r.stored_ns, .{ .rrs = verified.rrs, .until = proven }, keys.expires());
-            g.keep(s.rrset.unwrap().?);
+            try denial.absorb(g, signer, r.stored_ns, .{ .rrs = verified.rrs, .until = proven }, keys.cell.expires());
+            g.keep(rs.id);
             return .{ .step = .settle(ds, until) };
         },
         .alias, .yxdomain => unreachable,
@@ -232,12 +213,12 @@ pub fn runAhead(g: *Graph, id: CellId) !Step(.ahead) {
     const s = g.cell(id).scratch.ahead;
     const name = g.cell(id).name;
     const done: Step(.ahead) = .settle({}, g.now());
-    if (s.judge == .none) s.judge = .wrap(switch (g.cell(id).key.rtype) {
-        .dnskey => try g.demand(id, model.Key.of(.dnskey, name, .a), name),
-        .ds => try g.demand(id, model.Key.of(.ds, name, .a), name),
-        else => try demandSecure(g, id, s.rrset.unwrap() orelse return done),
-    } orelse return done);
-    return if (g.cell(s.judge.unwrap().?).settled()) done else .pending;
+    const judge_id = switch (g.cell(id).key.rtype) {
+        .dnskey => (try g.need(id, .dnskey, name, .a) orelse return done).id,
+        .ds => (try g.need(id, .ds, name, .a) orelse return done).id,
+        else => (try needSecure(g, id, s.rrset.unwrap() orelse return done) orelse return done).id,
+    };
+    return if (g.cell(judge_id).settled()) done else .pending;
 }
 
 pub fn signedDown(g: *Graph, zone: dns.Name) !bool {
@@ -255,42 +236,44 @@ pub fn signedDown(g: *Graph, zone: dns.Name) !bool {
 
 pub fn runDnskey(g: *Graph, id: CellId) !Step(.dnskey) {
     const zone = g.cell(id).name;
-    const s = g.cell(id).scratch.dnskey;
-    if (s.ds == .none) s.ds = .wrap(try g.demand(id, model.Key.of(.ds, zone, .a), zone) orelse
-        return .fail(.unreachable_authority));
-    // Looks redundant with the demand below, but this one runs before the
+    const dc = try g.need(id, .ds, zone, .a) orelse return .fail(.unreachable_authority);
+    // Looks redundant with the need below, but this one runs before the
     // DS settles: a zone likely to be signed gets its keys fetched alongside.
-    if (s.rrset == .none and try signedDown(g, zone))
-        s.rrset = .wrap(try g.demand(id, model.Key.of(.rrset, zone, .dnskey), zone));
-    const dc = g.cell(s.ds.unwrap().?);
-    const ds = switch (dc.read(.ds)) {
+    if (try signedDown(g, zone)) _ = try g.need(id, .rrset, zone, .dnskey);
+    const ds = switch (dc.read()) {
         .pending => return .pending,
         .failed => |why| return .fail(why),
         .fact => |ds| ds,
     };
-    if (ds.status != .secure) return .settle(.{ .status = ds.status }, dc.expires());
-    if (s.rrset == .none) s.rrset = .wrap(try g.demand(id, model.Key.of(.rrset, zone, .dnskey), zone) orelse
-        return .fail(.unreachable_authority));
-    const rs = g.cell(s.rrset.unwrap().?);
-    const r = switch (rs.read(.rrset)) {
+    if (ds.status != .secure) return .settle(.{ .status = ds.status }, dc.cell.expires());
+    const rs = try g.need(id, .rrset, zone, .dnskey) orelse return .fail(.unreachable_authority);
+    const r = switch (rs.read()) {
         .pending => return .pending,
         .failed => |why| return .fail(why),
         .fact => |r| r,
     };
-    if (r.kind != .answer) return failChain(.dnskey, g, id, s.rrset.unwrap().?);
+    if (r.kind != .answer) return failChain(.dnskey, g, id, rs.id);
     var ds_data: std.ArrayList(dns.DsData) = .empty;
     for (ds.records) |rr| if (rr.rtype == .ds) try ds_data.append(g.scratch.allocator(), rr.ds());
     const budget = &g.payer.validation;
     const now = g.wallNow();
     const sig = (dnssec.validateDnskeyRrset(g.scratch.allocator(), r.answers, ds_data.items, zone, .{ .now = now, .budget = budget, .memo = &g.verify_memo }) catch |err| return spent(.dnskey, g, err)) orelse
-        return failChain(.dnskey, g, id, s.rrset.unwrap().?);
-    g.authenticUntil(s.rrset.unwrap().?, capExpiry(g, .of(sig, now), r.stored_ns));
+        return failChain(.dnskey, g, id, rs.id);
+    g.authenticUntil(rs.id, capExpiry(g, .of(sig, now), r.stored_ns));
     const keys = try dnssec.usableKeys(g.scratch.allocator(), r.answers, ds_data.items);
-    g.keep(s.rrset.unwrap().?);
-    return .settle(.{ .status = .secure, .records = keys }, @min(rs.expires(), dc.expires()));
+    g.keep(rs.id);
+    return .settle(.{ .status = .secure, .records = keys }, @min(rs.cell.expires(), dc.cell.expires()));
 }
 
-pub fn demandSecure(g: *Graph, by: CellId, rid: CellId) !?CellId {
+pub fn needSecure(g: *Graph, by: CellId, rid: CellId) !?graph.Input(.secure) {
+    const t = g.cell(rid);
+    const key = model.Key.of(.secure, t.name, t.key.rtype);
+    const sid = g.input(by, key) orelse try demandSecure(g, by, rid) orelse return null;
+    std.debug.assert(g.cell(sid).scratch.secure.target == rid);
+    return .of(g, sid);
+}
+
+fn demandSecure(g: *Graph, by: CellId, rid: CellId) !?CellId {
     const t = g.cell(rid);
     std.debug.assert(t.read(.rrset) == .fact);
     const key = model.Key.of(.secure, t.name, t.key.rtype);
@@ -314,19 +297,18 @@ pub fn runSecure(g: *Graph, id: CellId) !Step(.secure) {
     const s = g.cell(id).scratch.secure;
     const t = g.cell(s.target);
     const zone = t.read(.rrset).fact.zone;
-    if (s.zone_ds == .none) s.zone_ds = .wrap(try g.demand(id, model.Key.of(.ds, zone, .a), zone) orelse
-        return .fail(.unreachable_authority));
-    const zd = g.cell(s.zone_ds.unwrap().?);
-    switch (switch (zd.read(.ds)) {
+    const zd = try g.need(id, .ds, zone, .a) orelse return .fail(.unreachable_authority);
+    const zone_ds = switch (zd.read()) {
         .pending => return .pending,
         .failed => |why| return .fail(why),
-        .fact => |ds| ds.status,
-    }) {
+        .fact => |ds| ds,
+    };
+    switch (zone_ds.status) {
         .secure, .absent => {},
-        .insecure => return .settle(.{ .status = .insecure }, zd.expires()),
+        .insecure => return .settle(.{ .status = .insecure }, zd.cell.expires()),
     }
     while (true) {
-        if (s.fault == null) switch (judge(g, id, s, t, @min(t.expires(), zd.expires())) catch |err| return spent(.secure, g, err)) {
+        if (s.fault == null) switch (judge(g, id, s, t, zone_ds, @min(t.expires(), zd.cell.expires())) catch |err| return spent(.secure, g, err)) {
             .step => |step| return step,
             .fault => |f| s.fault = f,
         };
@@ -335,7 +317,7 @@ pub fn runSecure(g: *Graph, id: CellId) !Step(.secure) {
         // A proof may sit below an insecure cut only where the data it speaks
         // for does: the name denied, if that is the zone's, else its own owner.
         const deepest = if (c.is == .proof and r.target.isSubdomainOf(zone)) proof.deepestApex(r.target, t.key.rtype) else proof.deepestApex(c.owner, c.rtype);
-        switch (try s.probe.run(g, id, zone, deepest)) {
+        switch (try probe(g, id, zone, deepest)) {
             .pending => return .pending,
             .stopped => |why| return .fail(why),
             .insecure => |until| {
@@ -344,17 +326,15 @@ pub fn runSecure(g: *Graph, id: CellId) !Step(.secure) {
                 s.next += 1;
                 s.below = no_bound;
                 s.fault = null;
-                s.probe = .{};
             },
-            .none => return if (s.fault.?.failure(g)) |why| .fail(why) else failBogus(.secure, g, s.target),
+            .none => return if (s.fault.?.failure()) |why| .fail(why) else failBogus(.secure, g, s.target),
         }
     }
 }
 
-fn judge(g: *Graph, id: CellId, s: *SecureScratch, t: *const graph.Cell, until: i64) !Judged(.secure) {
+fn judge(g: *Graph, id: CellId, s: *SecureScratch, t: *const graph.Cell, zd: *const Chain, until: i64) !Judged(.secure) {
     const r = t.read(.rrset).fact;
     const qtype = t.key.rtype;
-    const zd = g.cell(s.zone_ds.unwrap().?).read(.ds).fact;
     // A name proven no zone belongs to the zone whose denial proved it.
     const within = if (zd.status == .absent) proof.denialZone(zd.records, r.zone).? else r.zone;
     if (!s.fetched) {
@@ -379,18 +359,16 @@ fn judge(g: *Graph, id: CellId, s: *SecureScratch, t: *const graph.Cell, until: 
             },
             .rrset, .proof, .denial => {
                 const signer = signerOf(r, c, within, s.below) orelse break :f .bogus;
-                if (!keysOf(g, s.key, signer)) s.key = .wrap(try g.demand(id, model.Key.of(.dnskey, signer, .a), signer));
-                const kid = s.key.unwrap() orelse break :f .unreachable_authority;
-                const kc = g.cell(kid);
-                const keys = switch (kc.read(.dnskey)) {
+                const kc = try g.need(id, .dnskey, signer, .a) orelse break :f .{ .input = .unreachable_authority };
+                const keys = switch (kc.read()) {
                     .pending => {
                         s.next = c.slot;
                         return .{ .step = .pending };
                     },
-                    .failed => break :f .{ .input = kid },
+                    .failed => |why| break :f .{ .input = why },
                     .fact => |keys| keys,
                 };
-                s.expires = @min(s.expires, kc.expires());
+                s.expires = @min(s.expires, kc.cell.expires());
                 switch (keys.status) {
                     .secure => {},
                     .insecure => {
@@ -410,7 +388,7 @@ fn judge(g: *Graph, id: CellId, s: *SecureScratch, t: *const graph.Cell, until: 
                 if (c.is == .denial) {
                     const own = try verifiedProofs(g, r, qtype, s, signer);
                     switch (try proof.validateNegativeProof(own.rrs, c.owner, c.rtype, r.kind == .nxdomain, signer, budget)) {
-                        .secure => try denial.absorb(g, signer, r.stored_ns, own, kc.expires()),
+                        .secure => try denial.absorb(g, signer, r.stored_ns, own, kc.cell.expires()),
                         .insecure => s.status = .insecure,
                         .bogus, .unchecked => break :f .bogus,
                     }
@@ -430,8 +408,8 @@ fn judge(g: *Graph, id: CellId, s: *SecureScratch, t: *const graph.Cell, until: 
                     const own = try verifiedProofs(g, r, qtype, s, verified.signer_name);
                     switch (try proof.proveNoCloserMatch(own.rrs, c.owner, verified.labels, verified.signer_name, budget)) {
                         .secure => {
-                            try denial.absorb(g, verified.signer_name, r.stored_ns, own, kc.expires());
-                            try publishSource(g, r, &c, verified, @min(cap, kc.expires()));
+                            try denial.absorb(g, verified.signer_name, r.stored_ns, own, kc.cell.expires());
+                            try publishSource(g, r, &c, verified, @min(cap, kc.cell.expires()));
                         },
                         .insecure => s.status = .insecure,
                         .bogus, .unchecked => break :f .bogus,
@@ -450,11 +428,6 @@ fn judge(g: *Graph, id: CellId, s: *SecureScratch, t: *const graph.Cell, until: 
     const chain: Chain = if (s.status == .secure) .{ .status = .secure, .proven_until_ns = s.proven } else .{ .status = .insecure };
     if (s.status == .secure) g.authenticUntil(s.target, s.proven);
     return .{ .step = .settle(chain, @min(until, s.expires)) };
-}
-
-fn keysOf(g: *Graph, key: OptionalCellId, signer: dns.Name) bool {
-    const kid = key.unwrap() orelse return false;
-    return g.cell(kid).name.eql(signer);
 }
 
 const max_claims = 2 * model.max_links + 2 + max_proof_claims;
@@ -568,28 +541,19 @@ fn signerOf(r: *const model.Reply, c: Claims.Claim, within: dns.Name, below: u8)
     return signer;
 }
 
-const Probe = struct {
-    cell: OptionalCellId = .none,
-    depth: u8 = 0,
-
-    fn run(p: *Probe, g: *Graph, id: CellId, above: dns.Name, deepest: dns.Name) !union(enum) { pending, insecure: i64, none, stopped: Failure } {
-        while (true) {
-            if (p.cell.unwrap()) |pid| {
-                const c = g.cell(pid);
-                switch (c.read(.ds)) {
-                    .pending => return .pending,
-                    .failed => |why| if (why.cause() == .asker) return .{ .stopped = why },
-                    .fact => |ds| if (ds.status == .insecure) return .{ .insecure = c.expires() },
-                }
-                p.cell = .none;
-            }
-            p.depth = @max(p.depth, above.depth()) + 1;
-            if (p.depth > deepest.depth()) return .none;
-            const candidate = deepest.ancestor(p.depth);
-            p.cell = .wrap(try g.demand(id, model.Key.of(.ds, candidate, .a), candidate) orelse return .{ .stopped = .unreachable_authority });
+fn probe(g: *Graph, id: CellId, above: dns.Name, deepest: dns.Name) !union(enum) { pending, insecure: i64, none, stopped: Failure } {
+    var depth = above.depth() + 1;
+    while (depth <= deepest.depth()) : (depth += 1) {
+        const candidate = deepest.ancestor(depth);
+        const ds = try g.need(id, .ds, candidate, .a) orelse return .{ .stopped = .unreachable_authority };
+        switch (ds.read()) {
+            .pending => return .pending,
+            .failed => |why| if (why.cause() == .asker) return .{ .stopped = why },
+            .fact => |f| if (f.status == .insecure) return .{ .insecure = ds.cell.expires() },
         }
     }
-};
+    return .none;
+}
 
 /// RFC 4035 §5.3.2: a verified expansion verified the wildcard's own set.
 fn publishSource(g: *Graph, r: *const model.Reply, c: *const Claims.Claim, verified: dns.RrsigData, until: i64) !void {

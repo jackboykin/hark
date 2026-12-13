@@ -37,7 +37,6 @@ const Attempt = struct { exchange: CellId, server: u8, need: Need, case: graph.C
 
 pub const Ask = struct {
     zone: dns.Name,
-    cut: OptionalCellId = .none,
     servers: [max_servers]na.AddressKey = undefined,
     nservers: u8 = 0,
     tried: u32 = 0,
@@ -212,12 +211,10 @@ pub const Kept = struct { msg: dns.Message, verdict: Verdict };
 
 const Verdict = union(enum) { reply: Reply, loop, none };
 
-const Above = struct { fact: OptionalCellId = .none, judge: OptionalCellId = .none };
-
 pub const RrsetScratch = struct {
     cut: OptionalCellId = .none,
-    dname: Above = .{},
-    denial: Above = .{},
+    dname: OptionalCellId = .none,
+    denial: OptionalCellId = .none,
     ask: ?Ask = null,
     /// Blobs `Graph.narrow` replaced. Names read from them are still in use,
     /// so they live as long as the cell.
@@ -227,13 +224,7 @@ pub const RrsetScratch = struct {
 };
 
 pub const CutScratch = struct {
-    parent: OptionalCellId = .none,
     ask: ?Ask = null,
-};
-
-pub const AddrScratch = struct {
-    rrset: OptionalCellId = .none,
-    judge: OptionalCellId = .none,
 };
 
 pub const AnswerScratch = struct {
@@ -300,8 +291,8 @@ pub fn runAnswer(comptime k: model.Kind, g: *Graph, id: CellId) !graph.Step(k) {
             // nothing can judge them.
             const signatures = qtype == .rrsig and kind_of_reply == .answer;
             if (s.judged == i) {
-                if (g.awaitsVerdict(last.key.kind) and !signatures) hop.judge = .wrap(try trust.demandSecure(g, id, hop.set) orelse
-                    return failAnswer(k, g, .unreachable_authority));
+                if (g.awaitsVerdict(last.key.kind) and !signatures) hop.judge = .wrap((try trust.needSecure(g, id, hop.set) orelse
+                    return failAnswer(k, g, .unreachable_authority)).id);
                 s.judged += 1;
             }
             switch (follow(g, s.hops[0..s.n], qtype)) {
@@ -367,19 +358,17 @@ pub fn runCut(g: *Graph, id: CellId) !graph.Step(.cut) {
     const parent_name = name.parent() orelse return .settle(.{ .zone = name }, std.math.maxInt(i64));
     if (!probeable(g, name)) return .fail(unplaced);
     const s = g.cell(id).scratch.cut;
-    if (s.parent == .none) s.parent = .wrap(try g.demand(id, Key.of(.cut, parent_name, .a), parent_name) orelse
-        return .fail(.unreachable_authority));
-    const parent = g.cell(s.parent.unwrap().?);
-    const pc = switch (parent.read(.cut)) {
+    const parent = try g.need(id, .cut, parent_name, .a) orelse return .fail(.unreachable_authority);
+    const pc = switch (parent.read()) {
         .pending => return .pending,
         .failed => |why| return .fail(why),
         .fact => |cut| cut.*,
     };
     // No cut below a name that does not exist (RFC 8020), and none kept, or
     // every name below a denial would store one.
-    if (deniedAbove(g, name, pc.zone) != null) return settleInside(parent, g.now());
+    if (deniedAbove(g, name, pc.zone) != null) return settleInside(parent.cell, g.now());
     if (g.held(Key.of(.rrset, name, .a))) |known| if (named(store.Rrset.of(known).zone, pc.zone))
-        return settleInside(parent, serving(g, known));
+        return settleInside(parent.cell, serving(g, known));
     if (s.ask == null) {
         s.ask = .{ .zone = pc.zone };
         try s.ask.?.seed(g, pc);
@@ -398,11 +387,11 @@ pub fn runCut(g: *Graph, id: CellId) !graph.Step(.cut) {
         },
         // Not published, unlike an NXDOMAIN: an answer may be data the parent
         // occludes, and nothing reads a NODATA.
-        .answered, .nodata => settleInside(parent, switch (kept.verdict) {
+        .answered, .nodata => settleInside(parent.cell, switch (kept.verdict) {
             .reply => |r| replyExpiry(r),
             .loop, .none => g.now(),
         }),
-        .nxdomain => if (try publishNxdomain(g, id, kept, name)) settleInside(parent, g.now()) else .fail(unplaced),
+        .nxdomain => if (try publishNxdomain(g, id, kept, name)) settleInside(parent.cell, g.now()) else .fail(unplaced),
         .failed => .fail(unplaced),
     };
 }
@@ -479,31 +468,26 @@ fn named(wire: []const u8, n: dns.Name) bool {
 
 pub fn runAddr(g: *Graph, id: CellId) !graph.Step(.addr) {
     if (try g.level(id) + 1 > g.cfg.max_resolve_depth) return .fail(.of(.too_deep));
-    const s = g.cell(id).scratch.addr;
-    const key = g.cell(id).key;
+    const family = g.cell(id).key.rtype;
     const host = g.cell(id).name;
-    if (s.rrset == .none) s.rrset = .wrap(try g.demand(id, key.at(.rrset, key.rtype), host) orelse
-        return .fail(.unreachable_authority));
-    const rid = s.rrset.unwrap().?;
-    const r = switch (g.cell(rid).read(.rrset)) {
+    const rs = try g.need(id, .rrset, host, family) orelse return .fail(.unreachable_authority);
+    const r = switch (rs.read()) {
         .pending => return .pending,
         .failed => |why| return .fail(why),
         .fact => |r| r,
     };
-    var expires = g.cell(rid).expires();
+    var expires = rs.cell.expires();
     if (g.cfg.trust_anchors != null) {
-        if (s.judge == .none) s.judge = .wrap(try trust.demandSecure(g, id, rid) orelse
-            return .fail(.unreachable_authority));
-        const j = g.cell(s.judge.unwrap().?);
-        switch (j.read(.secure)) {
+        const j = try trust.needSecure(g, id, rs.id) orelse return .fail(.unreachable_authority);
+        switch (j.read()) {
             .pending => return .pending,
             .failed => |why| return .fail(why),
             .fact => {},
         }
-        expires = @min(expires, j.expires());
+        expires = @min(expires, j.cell.expires());
     }
     var addrs: std.ArrayList(na.AddressKey) = .empty;
-    var own = ownAddresses(g, g.cell(rid).blob.?, key.rtype);
+    var own = ownAddresses(g, rs.cell.blob.?, family);
     while (own.next()) |x| try addrs.append(g.scratch.allocator(), x);
     std.debug.assert(addrs.items.len == 0 or r.answers[0].name.eql(host));
     return .settle(try g.cell(id).arena.allocator().dupe(na.AddressKey, addrs.items), expires);
@@ -537,11 +521,13 @@ pub fn runRrset(g: *Graph, id: CellId) !graph.Step(.rrset) {
     const s = g.cell(id).scratch.rrset;
     if (s.ask == null) {
         if (s.cut == .none) {
-            if (s.dname.fact == .none) if (dnameAbove(g, name)) |owner| try watchAbove(g, id, &s.dname, Key.of(.rrset, owner, .dname), owner);
-            switch (aboveSays(g, &s.dname)) {
+            if (s.dname == .none) if (dnameAbove(g, name)) |owner| {
+                s.dname = .wrap(try g.demand(id, Key.of(.rrset, owner, .dname), owner));
+            };
+            switch (try aboveSays(g, id, s.dname)) {
                 .waits => return .pending,
                 .answers => {
-                    const reply = try dnameRedirect(g, name, s.dname.fact.unwrap().?);
+                    const reply = try dnameRedirect(g, name, s.dname.unwrap().?);
                     return .settle(reply, replyExpiry(reply));
                 },
                 .silent => {},
@@ -555,10 +541,10 @@ pub fn runRrset(g: *Graph, id: CellId) !graph.Step(.rrset) {
             .failed => |why| return .fail(why),
             .cut => |cid| g.cell(cid).read(.cut).fact,
         };
-        if (s.denial.fact == .none) if (try belowDenial(g, id, s, cut.zone)) |blob| return .adopt(blob);
-        switch (aboveSays(g, &s.denial)) {
+        if (s.denial == .none) if (try belowDenial(g, id, s, cut.zone)) |blob| return .adopt(blob);
+        switch (try aboveSays(g, id, s.denial)) {
             .waits => return .pending,
-            .answers => return .adopt(g.cell(s.denial.fact.unwrap().?).blob.?.ref()),
+            .answers => return .adopt(g.cell(s.denial.unwrap().?).blob.?.ref()),
             .silent => {},
         }
         s.ask = .{ .zone = cut.zone };
@@ -649,13 +635,9 @@ fn publishDnames(g: *Graph, by: CellId, reply: Reply) !void {
     }
 }
 
-fn watchAbove(g: *Graph, id: CellId, above: *Above, key: Key, at: dns.Name) !void {
-    above.fact = .wrap(try g.demand(id, key, at));
-    if (above.fact.unwrap()) |aid| above.judge = .wrap(try trust.demandSecure(g, id, aid));
-}
-
-fn aboveSays(g: *Graph, above: *const Above) enum { waits, answers, silent } {
-    return switch (g.cell(above.judge.unwrap() orelse return .silent).read(.secure)) {
+fn aboveSays(g: *Graph, id: CellId, above: OptionalCellId) !enum { waits, answers, silent } {
+    const verdict = try trust.needSecure(g, id, above.unwrap() orelse return .silent) orelse return .silent;
+    return switch (verdict.read()) {
         .pending => .waits,
         .failed => .silent,
         .fact => |v| if (v.status == .secure) .answers else .silent,
@@ -667,7 +649,7 @@ fn belowDenial(g: *Graph, id: CellId, s: *RrsetScratch, zone: dns.Name) !?*store
     const d = deniedAbove(g, g.cell(id).name, zone) orelse return null;
     if (!provable(d.held)) return null;
     if (d.held.verdict.standing(g.instant())) |v| return if (v.status == .secure) d.held.ref() else null;
-    try watchAbove(g, id, &s.denial, Key.of(.rrset, d.at, .a), d.at);
+    s.denial = .wrap(try g.demand(id, Key.of(.rrset, d.at, .a), d.at));
     return null;
 }
 
@@ -1125,8 +1107,8 @@ fn gatherServers(g: *Graph, id: CellId, a: *Ask) !enum { pending, none, stopped,
     if (told(g, zone)) |servers| {
         for (servers) |h| a.hold(&found, .fromAddress(h));
     } else {
-        if (a.cut == .none) a.cut = .wrap(try g.demand(id, Key.of(.cut, zone, .a), zone) orelse return .none);
-        const cut = switch (g.cell(a.cut.unwrap().?).read(.cut)) {
+        const held = try g.need(id, .cut, zone, .a) orelse return .none;
+        const cut = switch (held.read()) {
             .pending => return .pending,
             .fact => |cut| cut,
             .failed => |why| switch (why.cause()) {
@@ -1137,7 +1119,8 @@ fn gatherServers(g: *Graph, id: CellId, a: *Ask) !enum { pending, none, stopped,
                 },
                 .asker => {
                     if (g.spent(g.payer)) return .stopped;
-                    a.cut = .none;
+                    // The asker's failure is not the zone's: ask again.
+                    g.drop(id, held.id);
                     return gatherServers(g, id, a);
                 },
             },
