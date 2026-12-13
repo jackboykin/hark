@@ -43,10 +43,10 @@ pub const Session = struct {
     const Phase = union(enum) {
         hello: *tls13.Handshake,
         handshake: Handshaking,
-        application: Pair,
+        application: Traffic,
     };
-    const Handshaking = struct { hs: *tls13.Handshake, keys: Pair };
-    const Pair = struct { read: Keys, write: Keys };
+    const Handshaking = struct { hs: *tls13.Handshake, keys: Traffic };
+    const Traffic = struct { read: Keys, write: Keys };
 
     pub fn begin(gpa: mem.Allocator, out: *[tls13.header_len + tls13.max_hello]u8, entropy: *const [tls13.entropy_len]u8) !struct { Session, []const u8 } {
         const h = try gpa.create(tls13.Handshake);
@@ -168,7 +168,7 @@ pub const Session = struct {
             .handshake => error.UnexpectedMessage,
             .done => |*done| {
                 const sealed = h.keys.write.seal(out, .handshake, done.flight());
-                const keys: Pair = .{ .read = .of(&done.application.server), .write = .of(&done.application.client) };
+                const keys: Traffic = .{ .read = .of(&done.application.server), .write = .of(&done.application.client) };
                 crypto.secureZero(u8, mem.asBytes(&h.keys));
                 h.hs.destroy(s.gpa);
                 s.phase = .{ .application = keys };
