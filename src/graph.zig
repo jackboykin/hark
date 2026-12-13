@@ -260,7 +260,7 @@ pub const Cell = struct {
     as_of: i64,
     orphan: bool = false,
     seen: u64 = 0,
-    state: State = .pending,
+    settlement: Settlement = .pending,
     bare_expires_ns: i64 = 0,
     waiters: std.DoublyLinkedList = .{},
     inputs: std.SinglyLinkedList = .{},
@@ -274,18 +274,42 @@ pub const Cell = struct {
         std.debug.assert(@sizeOf(Cell) <= 176);
     }
 
-    pub const State = union(enum) { pending, fact: *Value, failure: Failure };
+    const Settlement = union(enum) { pending, fact: *Value, failure: Failure };
+
+    pub fn Read(comptime T: type) type {
+        return union(enum) { pending, failed: Failure, fact: *const T };
+    }
+
+    pub fn read(c: *const Cell, comptime k: Kind) Read(model.Payload(k)) {
+        std.debug.assert(c.key.kind == k);
+        return switch (c.settlement) {
+            .pending => .pending,
+            .failure => |why| .{ .failed = why },
+            .fact => |v| .{ .fact = &@field(v.*, @tagName(k)) },
+        };
+    }
+
+    pub fn reply(c: *const Cell) Read(Reply) {
+        return switch (c.key.kind) {
+            inline .rrset, .stub => |k| switch (c.read(k)) {
+                .pending => .pending,
+                .failed => |why| .{ .failed = why },
+                .fact => |r| .{ .fact = r },
+            },
+            .cut, .addr, .answer, .ds, .dnskey, .secure, .exchange, .refresh, .ahead, .span => unreachable,
+        };
+    }
 
     pub fn expires(c: *const Cell) i64 {
         return if (c.blob) |b| b.expires_ns else c.bare_expires_ns;
     }
 
     pub fn settled(c: *const Cell) bool {
-        return c.state != .pending;
+        return c.settlement != .pending;
     }
 
     pub fn failure(c: *const Cell) ?Failure {
-        return if (c.state == .failure) c.state.failure else null;
+        return if (c.settlement == .failure) c.settlement.failure else null;
     }
 
     fn own(c: *Cell, v: anytype) !*@TypeOf(v) {
@@ -721,7 +745,7 @@ pub const Graph = struct {
     pub fn read(g: *Graph, exchange_id: CellId) Error!?dns.Message {
         const c = g.cell(exchange_id);
         const scratch = g.scratch.allocator();
-        var p = dns.parse(scratch, c.state.fact.exchange.reply.wire) catch |err| switch (err) {
+        var p = dns.parse(scratch, c.read(.exchange).fact.reply.wire) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => return null,
         };
@@ -899,13 +923,13 @@ pub const Graph = struct {
             .addr, .answer, .refresh, .ahead => {
                 const owned = try c.own(value);
                 c.bare_expires_ns = expires_ns;
-                c.state = .{ .fact = owned };
+                c.settlement = .{ .fact = owned };
             },
             .span => unreachable,
             .secure => |v| {
                 const owned = try c.own(value);
                 c.bare_expires_ns = expires_ns;
-                c.state = .{ .fact = owned };
+                c.settlement = .{ .fact = owned };
                 if (v.status == .secure) g.stats.trust.secure += 1 else g.stats.trust.insecure += 1;
                 const t = c.scratch.secure.target;
                 if (g.cell(t).blob) |b| b.verdict.stamp(v, expires_ns, g.now());
@@ -921,7 +945,7 @@ pub const Graph = struct {
         const owned = c.scratch.exchange.outcome;
         owned.* = .{ .exchange = outcome };
         c.bare_expires_ns = g.now();
-        c.state = .{ .fact = owned };
+        c.settlement = .{ .fact = owned };
         g.woken(id, false);
     }
 
@@ -940,7 +964,7 @@ pub const Graph = struct {
         errdefer g.store.unref(blob);
         // Owned before the cell is touched: a failed parse leaves it unsettled.
         const owned = try c.own(try store.Store.parse(c.arena.allocator(), blob));
-        c.state = .{ .fact = owned };
+        c.settlement = .{ .fact = owned };
         c.blob = blob;
     }
 
@@ -956,7 +980,7 @@ pub const Graph = struct {
             c.scratch.rrset.superseded = kept;
         }
         c.blob = blob;
-        c.state.fact.* = parsed;
+        c.settlement.fact.* = parsed;
     }
 
     /// With DNSSEC on, an rrset is no fact until judged: its bytes wait in
@@ -981,7 +1005,7 @@ pub const Graph = struct {
         std.debug.assert(!c.settled());
         if (g.cfg.trace) log.debug("{t}({f}) failed: {t} {s}", .{ c.key.kind, c.name, why.code(), why.text() });
         if (c.key.kind == .secure and why.code() == .dnssec_bogus) g.stats.trust.bogus += 1;
-        c.state = .{ .failure = why };
+        c.settlement = .{ .failure = why };
         c.bare_expires_ns = g.now();
         g.woken(id, false);
     }
@@ -1108,7 +1132,7 @@ pub const Graph = struct {
     pub fn held(g: *Graph, key: Key) ?*store.Blob {
         return switch (g.served(key, g.indexed(key)) orelse return null) {
             .stored => |e| e,
-            .live => |id| if (g.cell(id).state == .fact) g.cell(id).blob.? else null,
+            .live => |id| if (g.cell(id).settlement == .fact) g.cell(id).blob.? else null,
         };
     }
 
@@ -1119,7 +1143,7 @@ pub const Graph = struct {
 
     fn liveFact(g: *Graph, id: CellId) ?Fact {
         const c = g.cell(id);
-        return if (c.state == .fact) .{ .value = c.state.fact.*, .expires_ns = c.expires() } else null;
+        return if (c.settlement == .fact) .{ .value = c.settlement.fact.*, .expires_ns = c.expires() } else null;
     }
 
     fn materialise(g: *Graph, key: Key, name: dns.Name, e: *store.Blob) !CellId {
@@ -1226,13 +1250,13 @@ pub const Graph = struct {
     pub fn demandHop(g: *Graph, by: CellId, own: Key, name: dns.Name) !?CellId {
         const live = g.indexed(own);
         const found = g.served(own, live);
-        const holds_own = if (found) |s| s == .stored or g.cell(s.live).state == .fact else false;
+        const holds_own = if (found) |s| s == .stored or g.cell(s.live).settlement == .fact else false;
         if (!holds_own and walk.cnameAnswers(own.rtype)) {
             const alias = own.at(own.kind, .cname);
             const alias_live = g.indexed(alias);
             if (g.served(alias, alias_live)) |s| if (switch (s) {
                 .stored => |e| store.Rrset.of(e).kind == .alias,
-                .live => |id| g.cell(id).state == .fact and g.cell(id).state.fact.reply().kind == .alias,
+                .live => |id| g.cell(id).reply() == .fact and g.cell(id).reply().fact.kind == .alias,
             }) return g.demandFound(by, alias, name, alias_live, s);
         }
         return g.demandFound(by, own, name, live, found);
@@ -1798,10 +1822,10 @@ test "narrowing a cell keeps slices borrowed from its earlier blobs alive until 
     const first_reply: Reply = .{ .kind = .answer, .answers = &.{a_rr}, .target = name, .zone = zone, .stored_ns = q.now, .ttl = 300 };
     try g.settle(id, .{ .rrset = first_reply }, q.now + 300 * std.time.ns_per_s);
     g.store.drop(g.cell(id).blob.?);
-    const held_zone = g.cell(id).state.fact.rrset.zone;
-    const held_owner = g.cell(id).state.fact.rrset.answers[0].name;
+    const held_zone = g.cell(id).read(.rrset).fact.zone;
+    const held_owner = g.cell(id).read(.rrset).fact.answers[0].name;
     try g.narrow(id, first_reply);
-    const second_zone = g.cell(id).state.fact.rrset.zone;
+    const second_zone = g.cell(id).read(.rrset).fact.zone;
     try g.narrow(id, first_reply);
     try testing.expect(held_zone.eql(zone));
     try testing.expect(held_owner.eql(name));
@@ -1822,6 +1846,6 @@ test "a cell settled from another blob outlives that blob" {
     defer g.unhold(id);
     try g.settleAs(id, src);
     g.store.unref(src);
-    try testing.expect(g.cell(id).state.fact.rrset.zone.eql(zone));
-    try testing.expect(g.cell(id).state.fact.rrset.target.eql(above));
+    try testing.expect(g.cell(id).read(.rrset).fact.zone.eql(zone));
+    try testing.expect(g.cell(id).read(.rrset).fact.target.eql(above));
 }

@@ -1019,7 +1019,7 @@ fn walkSiblings(arena: Allocator, seed: u64, stagger_ms: u32, planted: Siblings)
             if (key.eql(ns2) and ns2_ms == null) ns2_ms = at_ms;
         }
     }
-    try testing.expectEqual(.answer, g.cell(g.cell(root).state.fact.answer.hops[0].set).state.fact.rrset.kind);
+    try testing.expectEqual(.answer, g.cell(g.cell(root).read(.answer).fact.hops[0].set).read(.rrset).fact.kind);
     g.unhold(root);
     const took_ms = @divTrunc(s.now_ns - start, std.time.ns_per_ms);
     while (s.next(horizon)) |ev| g.complete(ev.id, ev.completion);

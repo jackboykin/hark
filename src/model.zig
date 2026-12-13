@@ -227,14 +227,11 @@ pub const Value = union(Kind) {
     refresh: void,
     ahead: void,
     span: void,
-
-    pub fn reply(v: Value) Reply {
-        return switch (v) {
-            .rrset, .stub => |r| r,
-            .cut, .addr, .answer, .ds, .dnskey, .secure, .exchange, .refresh, .ahead, .span => unreachable,
-        };
-    }
 };
+
+pub fn Payload(comptime k: Kind) type {
+    return @FieldType(Value, @tagName(k));
+}
 
 /// `absent`, for `ds` and `dnskey` only: the parent's signed denial shows no
 /// delegation, so the name is no zone. Bogus is not a value: it fails.

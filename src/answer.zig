@@ -293,7 +293,7 @@ fn hopOf(d: *const Desk, b: *store.Blob, r: store.Rrset, until: i64) Hop {
 fn build(d: *const Desk, arena: Allocator, root: model.CellId, q: dns.Question, c: Client) !Served {
     const g = d.g;
     if (failureOf(g, root, c.cd)) |why| return try stale(d, arena, q, c) orelse servfailOf(q, why);
-    const a = g.cell(root).state.fact.answer;
+    const a = g.cell(root).read(.answer).fact;
     std.debug.assert(a.hops.len > 0);
     var secure = true;
     const hops = try arena.alloc(Hop, a.hops.len);
@@ -305,13 +305,13 @@ fn build(d: *const Desk, arena: Allocator, root: model.CellId, q: dns.Question, 
             secure = false;
             continue;
         };
-        switch (g.cell(j).state) {
+        switch (g.cell(j).read(.secure)) {
             .fact => |v| {
-                secure = secure and v.secure.status == .secure;
-                hop.life = lifeOf(g, v.secure.proven_until_ns);
+                secure = secure and v.status == .secure;
+                hop.life = lifeOf(g, v.proven_until_ns);
             },
             // Reached only under CD: a failed verdict proved nothing, so it bounds no TTL.
-            .failure => secure = false,
+            .failed => secure = false,
             .pending => unreachable,
         }
     }
@@ -321,7 +321,7 @@ fn build(d: *const Desk, arena: Allocator, root: model.CellId, q: dns.Question, 
 pub fn failureOf(g: *graph.Graph, root: model.CellId, cd: bool) ?model.Failure {
     if (g.cell(root).failure()) |why| return why;
     if (cd) return null;
-    for (g.cell(root).state.fact.answer.hops) |h| {
+    for (g.cell(root).read(.answer).fact.hops) |h| {
         const j = h.judge.unwrap() orelse continue;
         if (g.cell(j).failure()) |why| return why;
     }
