@@ -885,7 +885,7 @@ pub const Graph = struct {
 
     pub fn settle(g: *Graph, id: CellId, value: Value, expires_ns: i64) !void {
         const c = g.cell(id);
-        std.debug.assert(!c.settled());
+        std.debug.assert(!c.settled() and std.meta.activeTag(value) == c.key.kind);
         if (g.cfg.trace) switch (value) {
             .ds, .dnskey, .secure => |chain| log.debug("{t}({f}) -> {t} for {d} s", .{ std.meta.activeTag(value), c.name, chain.status, @divTrunc(expires_ns - g.now(), std.time.ns_per_s) }),
             .cut, .addr, .rrset, .stub, .answer, .exchange, .refresh, .ahead, .span => {},
