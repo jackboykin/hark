@@ -11,6 +11,7 @@ const delegation = @import("delegation.zig");
 
 const Graph = graph.Graph;
 const CellId = model.CellId;
+const Step = graph.Step(.stub);
 const Failure = model.Failure;
 
 pub const Zone = struct {
@@ -46,24 +47,21 @@ pub const Scratch = struct {
 
 const referred: Failure = .of(.stub_referred);
 
-pub fn run(g: *Graph, id: CellId) !void {
+pub fn run(g: *Graph, id: CellId) !Step {
     const name = g.cell(id).name;
     const qtype = g.cell(id).key.rtype;
     const s = g.cell(id).scratch.stub;
     if (s.ask == null) s.ask = .{ .zone = of(g.cfg.stub_zones, name, qtype).?.apex };
     const a = &s.ask.?;
-    switch (try walk.ask(g, id, a, name, qtype)) {
-        .pending => return,
-        .exhausted => return g.failRemembered(id, walk.ended(g, a)),
-        .reply => |kept| {
-            if (delegation.extractReferral(kept.msg, name, a.zone) != null) return g.failRemembered(id, referred);
-            return switch (kept.verdict) {
-                .reply => |r| g.settle(id, .{ .stub = r }, walk.replyExpiry(r)),
-                .loop => g.failRemembered(id, walk.Links.loop),
-                .none => g.failRemembered(id, walk.ended(g, a)),
-            };
+    return switch (try walk.ask(g, id, a, name, qtype)) {
+        .pending => .pending,
+        .exhausted => .failRemembered(walk.ended(g, a)),
+        .reply => |kept| if (delegation.extractReferral(kept.msg, name, a.zone) != null) .failRemembered(referred) else switch (kept.verdict) {
+            .reply => |r| .settle(r, walk.replyExpiry(r)),
+            .loop => .failRemembered(walk.Links.loop),
+            .none => .failRemembered(walk.ended(g, a)),
         },
-    }
+    };
 }
 
 test "a stub zone never claims a name whose answer its RFC fixes" {

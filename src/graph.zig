@@ -252,6 +252,33 @@ pub const Scratch = union(enum) {
     }
 };
 
+pub fn Step(comptime k: Kind) type {
+    return union(enum) {
+        pending,
+        fact: struct { value: model.Payload(k), expires_ns: i64 },
+        adopted: if (k == .rrset) *store.Blob else noreturn,
+        failure: Failure,
+        remembered: Failure,
+
+        pub fn settle(value: model.Payload(k), expires_ns: i64) @This() {
+            return .{ .fact = .{ .value = value, .expires_ns = expires_ns } };
+        }
+
+        pub fn fail(why: Failure) @This() {
+            return .{ .failure = why };
+        }
+
+        pub fn failRemembered(why: Failure) @This() {
+            return .{ .remembered = why };
+        }
+
+        /// Takes `blob`'s reference.
+        pub fn adopt(blob: *store.Blob) @This() {
+            return .{ .adopted = blob };
+        }
+    };
+}
+
 pub const Cell = struct {
     key: Key,
     name: dns.Name,
@@ -949,12 +976,17 @@ pub const Graph = struct {
         g.woken(id, false);
     }
 
-    pub fn settleAs(g: *Graph, id: CellId, v: *store.Blob) !void {
+    /// Takes `v`'s reference.
+    fn settleAs(g: *Graph, id: CellId, v: *store.Blob) !void {
         const c = g.cell(id);
         std.debug.assert(!c.settled() and c.key.kind == .rrset);
         std.debug.assert(!g.awaitsVerdict(c.key.kind) or v.verdict.judged());
-        const blob = try g.store.build(c.key, try store.Store.parse(g.scratch.allocator(), v), v.end());
-        blob.verdict = v.verdict;
+        const blob = if (v.key().eql(c.key)) v else copy: {
+            defer g.store.unref(v);
+            const b = try g.store.build(c.key, try store.Store.parse(g.scratch.allocator(), v), v.end());
+            b.verdict = v.verdict;
+            break :copy b;
+        };
         try g.attach(c, blob);
         g.woken(id, false);
     }
@@ -992,10 +1024,15 @@ pub const Graph = struct {
     pub fn keep(g: *Graph, id: CellId) void {
         const c = g.cell(id);
         const blob = c.blob orelse return;
-        if (blob.expires_ns <= g.now()) return;
-        if (g.store.any(c.key) == blob) return;
-        if (g.forgets(.keep, c.key) catch false) return;
         std.debug.assert(blob.key().eql(c.key));
+        g.keepBlob(blob);
+    }
+
+    pub fn keepBlob(g: *Graph, blob: *store.Blob) void {
+        if (blob.expires_ns <= g.now()) return;
+        const key = blob.key();
+        if (g.store.any(key) == blob) return;
+        if (g.forgets(.keep, key) catch false) return;
         // Refused or short of memory, the bytes are not kept: the fact stands.
         g.store.put(blob.ref()) catch g.store.unref(blob);
     }
@@ -1435,17 +1472,27 @@ pub const Graph = struct {
             g.schedule = std.hash.Wyhash.hash(g.schedule, mem.asBytes(&g.cell(id).key.hash()));
         }
         switch (g.cell(id).key.kind) {
-            .cut => try walk.runCut(g, id),
-            .rrset => try walk.runRrset(g, id),
-            .stub => try stub.run(g, id),
-            .addr => try walk.runAddr(g, id),
-            .answer, .refresh => try walk.runAnswer(g, id),
-            .ds => try trust.runDs(g, id),
-            .dnskey => try trust.runDnskey(g, id),
-            .secure => try trust.runSecure(g, id),
-            .ahead => try trust.runAhead(g, id),
+            .cut => try g.take(.cut, id, try walk.runCut(g, id)),
+            .rrset => try g.take(.rrset, id, try walk.runRrset(g, id)),
+            .stub => try g.take(.stub, id, try stub.run(g, id)),
+            .addr => try g.take(.addr, id, try walk.runAddr(g, id)),
+            inline .answer, .refresh => |k| try g.take(k, id, try walk.runAnswer(k, g, id)),
+            .ds => try g.take(.ds, id, try trust.runDs(g, id)),
+            .dnskey => try g.take(.dnskey, id, try trust.runDnskey(g, id)),
+            .secure => try g.take(.secure, id, try trust.runSecure(g, id)),
+            .ahead => try g.take(.ahead, id, try trust.runAhead(g, id)),
             .exchange => {},
             .span => unreachable,
+        }
+    }
+
+    fn take(g: *Graph, comptime k: Kind, id: CellId, step: Step(k)) !void {
+        switch (step) {
+            .pending => {},
+            .fact => |f| try g.settle(id, @unionInit(Value, @tagName(k), f.value), f.expires_ns),
+            .adopted => |blob| try g.settleAs(id, blob),
+            .failure => |why| g.fail(id, why),
+            .remembered => |why| g.failRemembered(id, why),
         }
     }
 
@@ -1844,7 +1891,7 @@ test "a cell settled from another blob outlives that blob" {
     const id = try g.newCell(Key.of(.rrset, below, .a), below, 0);
     g.cell(id).holds += 1;
     defer g.unhold(id);
-    try g.settleAs(id, src);
+    try g.settleAs(id, src.ref());
     g.store.unref(src);
     try testing.expect(g.cell(id).read(.rrset).fact.zone.eql(zone));
     try testing.expect(g.cell(id).read(.rrset).fact.target.eql(above));

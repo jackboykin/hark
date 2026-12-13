@@ -431,12 +431,13 @@ const Asked = struct {
     allowance: *rrsig.ValidationBudget,
 };
 
-pub fn deny(g: *Graph, id: CellId) !bool {
-    const r = try read(g, g.scratch.allocator(), g.cell(id).name, g.cell(id).key.rtype) orelse return false;
-    try g.settle(id, .{ .rrset = r.reply }, r.expires_ns);
-    r.stamp(g.cell(id).blob.?, g.now());
-    g.keep(id);
-    return true;
+pub fn deny(g: *Graph, id: CellId) !?*store.Blob {
+    const c = g.cell(id);
+    const r = try read(g, g.scratch.allocator(), c.name, c.key.rtype) orelse return null;
+    const blob = try g.store.build(c.key, .{ .rrset = r.reply }, r.expires_ns);
+    r.stamp(blob, g.now());
+    g.keepBlob(blob);
+    return blob;
 }
 
 pub fn read(g: *Graph, arena: std.mem.Allocator, name: dns.Name, qtype: dns.RType) !?Read {
