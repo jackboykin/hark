@@ -81,6 +81,7 @@ pub fn build(b: *std.Build) !void {
     // It reads its own file list, which the build cannot see change.
     lint.has_side_effects = true;
     b.step("lint", "Check what zig fmt leaves alone (lint.zig)").dependOn(&lint.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lint_exe.root_module })).step);
 
     const release = b.step("release", "Build every file a release ships: a binary per shipped architecture and the systemd unit");
     release.dependOn(&b.addInstallFileWithDir(b.path("systemd/hark.service"), .{ .custom = "release" }, "hark.service").step);

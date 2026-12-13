@@ -1,5 +1,6 @@
 //! hark's own lint, on the compiler's parser: what `zig fmt` leaves alone
-//! and hark holds itself to. `zig build lint` runs it.
+//! and hark holds itself to. `zig build lint` runs it; `zig build test` runs
+//! each rule on its samples.
 //!
 //! - Every file opens with a `//!` naming what it holds.
 //! - No comment trails code outside a test.
@@ -7,26 +8,20 @@
 //! - Nothing std marks deprecated is used.
 //! - No `@constCast`.
 //! - No `anyerror` outside a test.
-//! - Nothing under src/ hashes a string with std's fixed seed.
-//! - Nothing under src/ but slab.zig takes memory from std's allocators
-//!   outside a test, so the reserve sees all hark holds.
+//! - Nothing under src/ names what `bans` forbids it: std's fixed-seed string
+//!   hashes, std's allocators outside slab.zig, and the OS outside the shell.
 //! - A function or test is at most 100 lines of code, nests control flow at
 //!   most 4 deep, and takes at most 7 parameters.
 //! - A `pub` declaration is named by another file.
 //! - No import cycle outside the named knots, and no import left unused.
+//! - No file under src/ but a shell file imports one, outside a test.
 //! - Every file under src/ is listed in root.zig, or its tests never run.
-//! - Only the files named as the shell touch the OS, and no other file under
-//!   src/ imports one, outside a test.
 
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Ast = std.zig.Ast;
 const Io = std.Io;
-
-const File = struct { path: []const u8, tree: Ast };
-
-var problems: usize = 0;
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -39,61 +34,104 @@ pub fn main(init: std.process.Init) !void {
     while (args.next()) |root| try collect(arena, io, root, &paths);
     mem.sort([]const u8, paths.items, {}, lessThan);
     const files = try arena.alloc(File, paths.items.len);
-    for (files, paths.items) |*f, path| f.* = .{ .path = path, .tree = try load(arena, io, path) };
+    for (files, paths.items) |*f, path| f.* = try .init(arena, path, try load(arena, io, path));
 
-    const enums = try ownEnums(arena, files);
-    for (files) |f| {
-        header(f);
-        try trailing(arena, f);
-        try switches(arena, f, enums);
-        try deprecated(arena, f, &lib);
-        constCast(f);
-        try anyError(arena, f);
-        try unseeded(arena, f);
-        try unreserved(arena, f);
-        try shape(arena, f);
-        unusedImports(f);
-        try pure(arena, f);
-    }
-    try needlessPub(arena, files);
-    try cycles(arena, files);
-    try listed(arena, files);
-    if (problems > 0) {
-        std.debug.print("lint: {d} problem{s}\n", .{ problems, if (problems == 1) "" else "s" });
+    var l: Lint = .{ .arena = arena, .files = files, .enums = try ownEnums(arena, files), .lib = &lib };
+    for (rules) |rule| try rule.run(&l);
+    for (l.problems.items) |p| std.debug.print("{s}\n", .{p});
+    if (l.problems.items.len > 0) {
+        std.debug.print("lint: {d} problem{s}\n", .{ l.problems.items.len, if (l.problems.items.len == 1) "" else "s" });
         std.process.exit(1);
     }
 }
 
-fn report(f: File, token: Ast.TokenIndex, comptime fmt: []const u8, args: anytype) void {
-    const at = f.tree.tokenLocation(0, token);
-    std.debug.print("{s}:{d}:{d}: " ++ fmt ++ "\n", .{ f.path, at.line + 1, at.column + 1 } ++ args);
-    problems += 1;
-}
+const Error = Std.Error;
 
-fn header(f: File) void {
-    if (f.tree.tokenTag(0) != .container_doc_comment) report(f, 0, "the file opens with no //! naming what it holds", .{});
+const Rule = union(enum) {
+    each: *const fn (l: *Lint, f: *const File) Error!void,
+    across: *const fn (l: *Lint) Error!void,
+
+    fn run(r: Rule, l: *Lint) !void {
+        switch (r) {
+            .each => |rule| for (l.files) |*f| try rule(l, f),
+            .across => |rule| try rule(l),
+        }
+    }
+};
+
+const rules = [_]Rule{
+    .{ .each = header },
+    .{ .each = trailing },
+    .{ .each = switches },
+    .{ .each = deprecated },
+    .{ .each = constCast },
+    .{ .each = anyError },
+    .{ .each = banned },
+    .{ .each = shape },
+    .{ .each = unusedImports },
+    .{ .each = shellImports },
+    .{ .across = needlessPub },
+    .{ .across = cycles },
+    .{ .across = listed },
+};
+
+const Lint = struct {
+    arena: Allocator,
+    files: []const File,
+    enums: []const Tags,
+    lib: *Std,
+    problems: std.ArrayList([]const u8) = .empty,
+
+    fn report(l: *Lint, f: *const File, token: Ast.TokenIndex, comptime fmt: []const u8, args: anytype) !void {
+        const at = f.tree.tokenLocation(0, token);
+        try l.say("{s}:{d}:{d}: " ++ fmt, .{ f.path, at.line + 1, at.column + 1 } ++ args);
+    }
+
+    fn say(l: *Lint, comptime fmt: []const u8, args: anytype) !void {
+        try l.problems.append(l.arena, try l.arena.print(fmt, args));
+    }
+};
+
+const File = struct {
+    path: []const u8,
+    tree: Ast,
+    tests: []const [2]Ast.TokenIndex,
+    aliases: Aliases,
+
+    fn init(arena: Allocator, path: []const u8, tree: Ast) !File {
+        var tests: std.ArrayList([2]Ast.TokenIndex) = .empty;
+        for (0..tree.nodes.len) |n| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(n));
+            if (tree.nodeTag(node) == .test_decl) try tests.append(arena, .{ tree.firstToken(node), tree.lastToken(node) });
+        }
+        return .{ .path = path, .tree = tree, .tests = tests.items, .aliases = try stdAliases(arena, tree) };
+    }
+
+    fn inTest(f: *const File, token: Ast.TokenIndex) bool {
+        for (f.tests) |r| if (token >= r[0] and token <= r[1]) return true;
+        return false;
+    }
+
+    fn inSrc(f: *const File) bool {
+        return mem.startsWith(u8, f.path, "src/");
+    }
+};
+
+fn header(l: *Lint, f: *const File) !void {
+    if (f.tree.tokenTag(0) != .container_doc_comment) try l.report(f, 0, "the file opens with no //! naming what it holds", .{});
 }
 
 /// A trailing comment labels what a name, or the line above, should say.
-fn trailing(arena: Allocator, f: File) !void {
+fn trailing(l: *Lint, f: *const File) !void {
     const t = f.tree;
-    const tests = try testRanges(arena, t);
     const starts = t.tokens.items(.start);
-    tokens: for (0..t.tokens.len - 1) |i| {
-        for (tests) |r| if (i >= r[0] and i <= r[1]) continue :tokens;
-        const gap = t.source[starts[i] + t.tokenSlice(@intCast(i)).len .. starts[i + 1]];
+    for (0..t.tokens.len - 1) |i| {
+        const token: Ast.TokenIndex = @intCast(i);
+        if (f.inTest(token)) continue;
+        const gap = t.source[starts[i] + t.tokenSlice(token).len .. starts[i + 1]];
         const line = gap[0 .. mem.findScalar(u8, gap, '\n') orelse gap.len];
-        if (mem.find(u8, line, "//") != null) report(f, @intCast(i), "a comment trails this line", .{});
+        if (mem.find(u8, line, "//") != null) try l.report(f, token, "a comment trails this line", .{});
     }
-}
-
-fn testRanges(arena: Allocator, t: Ast) ![]const [2]Ast.TokenIndex {
-    var ranges: std.ArrayList([2]Ast.TokenIndex) = .empty;
-    for (0..t.nodes.len) |n| {
-        const node: Ast.Node.Index = @fromBackingInt(@intCast(n));
-        if (t.nodeTag(node) == .test_decl) try ranges.append(arena, .{ t.firstToken(node), t.lastToken(node) });
-    }
-    return ranges.items;
 }
 
 const Tags = struct { open: bool, names: std.StringHashMapUnmanaged(void) };
@@ -122,14 +160,13 @@ fn ownEnums(arena: Allocator, files: []const File) ![]const Tags {
 }
 
 /// An `else` takes any tag added later without asking. Without types, a
-/// switch's tag literals say what it is over. Tags that
-/// fit an open enum of hark's (a wire type) need the `else`; tags that fit
-/// none are std's. Only tags that fit closed enums alone are judged.
-fn switches(arena: Allocator, f: File, enums: []const Tags) !void {
+/// switch's tag literals say what it is over. Tags that fit an open enum of
+/// hark's (a wire type) need the `else`; tags that fit none are std's. Only
+/// tags that fit closed enums alone are judged.
+fn switches(l: *Lint, f: *const File) !void {
     const t = f.tree;
     for (0..t.nodes.len) |n| {
-        const node: Ast.Node.Index = @fromBackingInt(@intCast(n));
-        const sw = t.fullSwitch(node) orelse continue;
+        const sw = t.fullSwitch(@fromBackingInt(@intCast(n))) orelse continue;
         var else_token: ?Ast.TokenIndex = null;
         var tags: std.ArrayList([]const u8) = .empty;
         var literals = true;
@@ -140,41 +177,43 @@ fn switches(arena: Allocator, f: File, enums: []const Tags) !void {
                 continue;
             }
             for (case.ast.values) |v| {
-                if (t.nodeTag(v) != .enum_literal) literals = false else try tags.append(arena, t.tokenSlice(t.nodeMainToken(v)));
+                if (t.nodeTag(v) != .enum_literal) literals = false else try tags.append(l.arena, t.tokenSlice(t.nodeMainToken(v)));
             }
         }
         const at = else_token orelse continue;
-        if (!literals or tags.items.len == 0) continue;
-        var open = false;
-        var closed = false;
-        for (enums) |e| {
-            const fits = for (tags.items) |tag| {
-                if (!e.names.contains(tag)) break false;
-            } else true;
-            if (fits) {
-                if (e.open) open = true else closed = true;
-            }
-        }
-        if (closed and !open) report(f, at, "an else over a closed enum or union: name its tags", .{});
+        if (literals and tags.items.len > 0 and closedOnly(l.enums, tags.items)) try l.report(f, at, "an else over a closed enum or union: name its tags", .{});
     }
+}
+
+fn closedOnly(enums: []const Tags, tags: []const []const u8) bool {
+    var closed = false;
+    for (enums) |e| {
+        const fits = for (tags) |tag| {
+            if (!e.names.contains(tag)) break false;
+        } else true;
+        if (fits and e.open) return false;
+        closed = closed or fits;
+    }
+    return closed;
 }
 
 /// std marks deprecations in doc comments only, so the compiler never warns
 /// before they go.
-fn deprecated(arena: Allocator, f: File, lib: *Std) !void {
+fn deprecated(l: *Lint, f: *const File) !void {
     const t = f.tree;
-    const aliases = try stdAliases(arena, t);
     for (0..t.nodes.len) |n| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(n));
         if (t.nodeTag(node) != .field_access) continue;
-        const path = try chain(arena, t, node, aliases) orelse continue;
+        const path = try chain(l.arena, t, node, f.aliases) orelse continue;
         // Reported where the deprecated name is, not again on what follows.
-        if (try lib.deprecation(path)) |d| if (d.step == path.len - 1) report(f, t.nodeData(node).node_and_token[1], "{s}", .{d.why});
+        if (try l.lib.deprecation(path)) |d| if (d.step == path.len - 1) try l.report(f, t.nodeData(node).node_and_token[1], "{s}", .{d.why});
     }
 }
 
-fn stdAliases(arena: Allocator, t: Ast) !std.StringHashMapUnmanaged([]const []const u8) {
-    var aliases: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+const Aliases = std.StringHashMapUnmanaged([]const []const u8);
+
+fn stdAliases(arena: Allocator, t: Ast) !Aliases {
+    var aliases: Aliases = .empty;
     for (t.rootDecls()) |d| {
         const v = t.fullVarDecl(d) orelse continue;
         const init = v.ast.init_node.unwrap() orelse continue;
@@ -186,7 +225,7 @@ fn stdAliases(arena: Allocator, t: Ast) !std.StringHashMapUnmanaged([]const []co
     return aliases;
 }
 
-fn chain(arena: Allocator, t: Ast, node: Ast.Node.Index, aliases: std.StringHashMapUnmanaged([]const []const u8)) !?[]const []const u8 {
+fn chain(arena: Allocator, t: Ast, node: Ast.Node.Index, aliases: Aliases) !?[]const []const u8 {
     return switch (t.nodeTag(node)) {
         .identifier => aliases.get(t.tokenSlice(t.nodeMainToken(node))),
         .field_access => {
@@ -221,7 +260,7 @@ const Std = struct {
 
     const Scope = struct { path: []const u8, tree: *const Ast, members: []const Ast.Node.Index };
 
-    fn file(s: *Std, path: []const u8) Error!Scope {
+    fn file(s: *Std, path: []const u8) Std.Error!Scope {
         const entry = try s.trees.getOrPut(s.arena, path);
         if (!entry.found_existing) {
             const tree = try s.arena.create(Ast);
@@ -241,7 +280,7 @@ const Std = struct {
         return null;
     }
 
-    fn into(s: *Std, at: Scope, decl: Ast.Node.Index, depth: u8) Error!?Scope {
+    fn into(s: *Std, at: Scope, decl: Ast.Node.Index, depth: u8) Std.Error!?Scope {
         if (depth > 8) return null;
         const t = at.tree.*;
         const v = t.fullVarDecl(decl) orelse return null;
@@ -266,7 +305,7 @@ const Std = struct {
         };
     }
 
-    fn resolve(s: *Std, at: Scope, node: Ast.Node.Index, depth: u8) Error!?Scope {
+    fn resolve(s: *Std, at: Scope, node: Ast.Node.Index, depth: u8) Std.Error!?Scope {
         const t = at.tree.*;
         const root: Scope = .{ .path = at.path, .tree = at.tree, .members = t.rootDecls() };
         return switch (t.nodeTag(node)) {
@@ -302,83 +341,89 @@ fn docDeprecated(t: Ast, decl: Ast.Node.Index) ?[]const u8 {
 }
 
 /// What is typed const stays const.
-fn constCast(f: File) void {
+fn constCast(l: *Lint, f: *const File) !void {
     for (0..f.tree.tokens.len) |i| {
         const token: Ast.TokenIndex = @intCast(i);
         if (f.tree.tokenTag(token) == .builtin and mem.eql(u8, f.tree.tokenSlice(token), "@constCast"))
-            report(f, token, "@constCast: what is typed const stays const", .{});
+            try l.report(f, token, "@constCast: what is typed const stays const", .{});
     }
 }
 
 /// An error set the compiler can't list hides what escapes through it.
-fn anyError(arena: Allocator, f: File) !void {
-    const t = f.tree;
-    const tests = try testRanges(arena, t);
-    tokens: for (0..t.tokens.len) |i| {
-        for (tests) |r| if (i >= r[0] and i <= r[1]) continue :tokens;
+fn anyError(l: *Lint, f: *const File) !void {
+    for (0..f.tree.tokens.len) |i| {
         const token: Ast.TokenIndex = @intCast(i);
-        if (t.tokenTag(token) == .identifier and mem.eql(u8, t.tokenSlice(token), "anyerror"))
-            report(f, token, "anyerror: name the errors that can escape", .{});
+        if (f.tree.tokenTag(token) == .identifier and mem.eql(u8, f.tree.tokenSlice(token), "anyerror") and !f.inTest(token))
+            try l.report(f, token, "anyerror: name the errors that can escape", .{});
     }
 }
 
-const fixed_seed = [_][]const []const u8{
-    &.{"StringHashMap"},
-    &.{"StringHashMapUnmanaged"},
-    &.{"StringArrayHashMapUnmanaged"},
-    &.{"BufMap"},
-    &.{"BufSet"},
-    &.{ "hash_map", "StringHashMap" },
-    &.{ "hash_map", "StringHashMapUnmanaged" },
-    &.{ "hash_map", "StringContext" },
-    &.{ "hash_map", "StringIndexContext" },
-    &.{ "hash_map", "StringIndexAdapter" },
-    &.{ "hash_map", "hashString" },
-    &.{ "array_hash_map", "String" },
-    &.{ "array_hash_map", "StringContext" },
-    &.{ "array_hash_map", "hashString" },
+const Ban = struct {
+    paths: []const []const []const u8,
+    exempt: []const []const u8 = &.{},
+    tests: bool = false,
+    why: []const u8,
 };
 
-/// Under a known seed, whoever picks the keys grinds collisions offline.
-/// bench/ and lint.zig key their maps with their own data.
-fn unseeded(arena: Allocator, f: File) !void {
-    if (!mem.startsWith(u8, f.path, "src/")) return;
+const bans = [_]Ban{
+    // Under a known seed, whoever picks the keys grinds collisions offline.
+    .{ .paths = &.{
+        &.{"StringHashMap"},
+        &.{"StringHashMapUnmanaged"},
+        &.{"StringArrayHashMapUnmanaged"},
+        &.{"BufMap"},
+        &.{"BufSet"},
+        &.{ "hash_map", "StringHashMap" },
+        &.{ "hash_map", "StringHashMapUnmanaged" },
+        &.{ "hash_map", "StringContext" },
+        &.{ "hash_map", "StringIndexContext" },
+        &.{ "hash_map", "StringIndexAdapter" },
+        &.{ "hash_map", "hashString" },
+        &.{ "array_hash_map", "String" },
+        &.{ "array_hash_map", "StringContext" },
+        &.{ "array_hash_map", "hashString" },
+    }, .tests = true, .why = "hashes with a fixed seed: key with keyed.Strings" },
+    // The reserve sees all hark holds only if all of it comes through the slab.
+    .{ .paths = &.{
+        &.{ "heap", "page_allocator" },
+        &.{ "heap", "smp_allocator" },
+        &.{ "heap", "c_allocator" },
+        &.{ "heap", "raw_c_allocator" },
+        &.{ "heap", "wasm_allocator" },
+        &.{ "heap", "PageAllocator" },
+        &.{ "heap", "DebugAllocator" },
+        &.{ "heap", "GeneralPurposeAllocator" },
+    }, .exempt = &.{"src/slab.zig"}, .why = "is memory the reserve never counts: take it from a slab tenant" },
+    // A pure file is handed what it needs.
+    .{ .paths = &.{
+        &.{"posix"},
+        &.{"os"},
+        &.{"c"},
+        &.{"fs"},
+        &.{"process"},
+        &.{"Thread"},
+        &.{ "Io", "Dir" },
+        &.{ "Io", "File" },
+    }, .exempt = &shell, .why = "is the OS: only a shell file names it" },
+};
+
+fn banned(l: *Lint, f: *const File) !void {
+    if (!f.inSrc()) return;
     const t = f.tree;
-    const aliases = try stdAliases(arena, t);
     for (0..t.nodes.len) |n| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(n));
         if (t.nodeTag(node) != .field_access) continue;
-        const path = try chain(arena, t, node, aliases) orelse continue;
-        for (fixed_seed) |name| if (samePath(path, name))
-            report(f, t.nodeData(node).node_and_token[1], "std's string hash has a fixed seed: key with keyed.Strings", .{});
+        const path = try chain(l.arena, t, node, f.aliases) orelse continue;
+        const at = t.nodeData(node).node_and_token[1];
+        for (bans) |ban| if (bannedHere(ban, f, at, path))
+            try l.report(f, at, "std.{s} {s}", .{ try mem.join(l.arena, ".", path), ban.why });
     }
 }
 
-const std_allocators = [_][]const []const u8{
-    &.{ "heap", "page_allocator" },
-    &.{ "heap", "smp_allocator" },
-    &.{ "heap", "c_allocator" },
-    &.{ "heap", "raw_c_allocator" },
-    &.{ "heap", "wasm_allocator" },
-    &.{ "heap", "PageAllocator" },
-    &.{ "heap", "DebugAllocator" },
-    &.{ "heap", "GeneralPurposeAllocator" },
-};
-
-fn unreserved(arena: Allocator, f: File) !void {
-    if (!mem.startsWith(u8, f.path, "src/") or mem.eql(u8, f.path, "src/slab.zig")) return;
-    const t = f.tree;
-    const aliases = try stdAliases(arena, t);
-    const tests = try testRanges(arena, t);
-    nodes: for (0..t.nodes.len) |n| {
-        const node: Ast.Node.Index = @fromBackingInt(@intCast(n));
-        if (t.nodeTag(node) != .field_access) continue;
-        const at = t.nodeData(node).node_and_token[1];
-        for (tests) |r| if (at >= r[0] and at <= r[1]) continue :nodes;
-        const path = try chain(arena, t, node, aliases) orelse continue;
-        for (std_allocators) |name| if (samePath(path, name))
-            report(f, at, "std's allocator: take memory from a slab tenant, which the reserve counts", .{});
-    }
+fn bannedHere(ban: Ban, f: *const File, at: Ast.TokenIndex, path: []const []const u8) bool {
+    if (holds(ban.exempt, f.path) or (!ban.tests and f.inTest(at))) return false;
+    for (ban.paths) |p| if (samePath(path, p)) return true;
+    return false;
 }
 
 fn samePath(a: []const []const u8, b: []const []const u8) bool {
@@ -393,16 +438,17 @@ const max_params = 7;
 
 /// Length finds the outlier; depth finds the stacked cases a count of lines
 /// cannot see.
-fn shape(arena: Allocator, f: File) !void {
+fn shape(l: *Lint, f: *const File) !void {
     const t = f.tree;
-    const line_of = try arena.alloc(u32, t.tokens.len);
+    const line_of = try l.arena.alloc(u32, t.tokens.len);
     var line: u32 = 0;
     var at: usize = 0;
-    for (line_of, t.tokens.items(.start)) |*l, start| {
+    for (line_of, t.tokens.items(.start)) |*n, start| {
         line += @intCast(mem.countScalar(u8, t.source[at..start], '\n'));
         at = start;
-        l.* = line;
+        n.* = line;
     }
+    const spans = try flow(l.arena, t);
     for (0..t.nodes.len) |n| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(n));
         const body = switch (t.nodeTag(node)) {
@@ -415,23 +461,22 @@ fn shape(arena: Allocator, f: File) !void {
         const last = t.lastToken(body);
         var lines: u32 = 0;
         var seen: ?u32 = null;
-        for (line_of[first..last]) |l| if (seen != l) {
-            seen = l;
+        for (line_of[first..last]) |at_line| if (seen != at_line) {
+            seen = at_line;
             lines += 1;
         };
-        if (lines > max_lines) report(f, name, "{d} lines of code, over {d}", .{ lines, max_lines });
-        const depth = try nesting(arena, t, first, last);
-        if (depth > max_depth) report(f, name, "control flow nests {d} deep, over {d}", .{ depth, max_depth });
+        if (lines > max_lines) try l.report(f, name, "{d} lines of code, over {d}", .{ lines, max_lines });
+        const depth = nesting(spans, first, last);
+        if (depth > max_depth) try l.report(f, name, "control flow nests {d} deep, over {d}", .{ depth, max_depth });
         if (t.nodeTag(node) != .fn_decl) continue;
         var buf: [1]Ast.Node.Index = undefined;
         const params = t.fullFnProto(&buf, t.nodeData(node).node_and_node[0]).?.ast.params.len;
-        if (params > max_params) report(f, name, "{d} parameters, over {d}", .{ params, max_params });
+        if (params > max_params) try l.report(f, name, "{d} parameters, over {d}", .{ params, max_params });
     }
 }
 
-/// The deepest stack of if, while, for and switch between two tokens. An
-/// `else if` continues its chain, it does not nest.
-fn nesting(arena: Allocator, t: Ast, first: Ast.TokenIndex, last: Ast.TokenIndex) !u32 {
+/// An `else if` continues its chain, it does not nest.
+fn flow(arena: Allocator, t: Ast) ![]const [2]Ast.TokenIndex {
     var spans: std.ArrayList([2]Ast.TokenIndex) = .empty;
     for (0..t.nodes.len) |n| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(n));
@@ -441,47 +486,28 @@ fn nesting(arena: Allocator, t: Ast, first: Ast.TokenIndex, last: Ast.TokenIndex
                 end = t.lastToken(full.ast.then_expr);
             };
         } else if (t.fullWhile(node) == null and t.fullFor(node) == null and t.fullSwitch(node) == null) continue;
-        const start = t.firstToken(node);
-        if (start >= first and end <= last) try spans.append(arena, .{ start, end });
+        try spans.append(arena, .{ t.firstToken(node), end });
     }
+    return spans.items;
+}
+
+fn nesting(spans: []const [2]Ast.TokenIndex, first: Ast.TokenIndex, last: Ast.TokenIndex) u32 {
     var deepest: u32 = 0;
-    for (spans.items) |inner| {
+    for (spans) |inner| {
+        if (!within(inner, first, last)) continue;
         var depth: u32 = 0;
-        for (spans.items) |outer| depth += @intFromBool(outer[0] <= inner[0] and inner[1] <= outer[1]);
+        for (spans) |outer| depth += @intFromBool(within(outer, first, last) and within(inner, outer[0], outer[1]));
         deepest = @max(deepest, depth);
     }
     return deepest;
 }
 
-/// Names std calls by convention, which no file of hark's needs to name.
-const called_by_std = [_][]const u8{ "main", "std_options", "panic", "format" };
-
-/// A name another file never says is a private name.
-fn needlessPub(arena: Allocator, files: []const File) !void {
-    const said = try arena.alloc(std.StringHashMapUnmanaged(void), files.len);
-    for (said, files) |*names, f| {
-        names.* = .empty;
-        for (0..f.tree.tokens.len) |i| {
-            const token: Ast.TokenIndex = @intCast(i);
-            if (f.tree.tokenTag(token) == .identifier) try names.put(arena, f.tree.tokenSlice(token), {});
-        }
-    }
-    for (files, 0..) |f, own| {
-        const t = f.tree;
-        tokens: for (0..t.tokens.len) |i| {
-            if (t.tokenTag(@intCast(i)) != .keyword_pub) continue;
-            var token: Ast.TokenIndex = @intCast(i + 1);
-            while (t.tokenTag(token) != .identifier) token += 1;
-            const name = t.tokenSlice(token);
-            for (called_by_std) |known| if (mem.eql(u8, name, known)) continue :tokens;
-            for (said, 0..) |names, other| if (other != own and names.contains(name)) continue :tokens;
-            report(f, token, "pub {s} is named by no other file", .{name});
-        }
-    }
+fn within(span: [2]Ast.TokenIndex, first: Ast.TokenIndex, last: Ast.TokenIndex) bool {
+    return span[0] >= first and span[1] <= last;
 }
 
 /// An import nothing reads claims a dependency the file does not have.
-fn unusedImports(f: File) void {
+fn unusedImports(l: *Lint, f: *const File) !void {
     const t = f.tree;
     decls: for (t.rootDecls()) |d| {
         const v = t.fullVarDecl(d) orelse continue;
@@ -491,8 +517,39 @@ fn unusedImports(f: File) void {
             const token: Ast.TokenIndex = @intCast(i);
             if (token != name and t.tokenTag(token) == .identifier and mem.eql(u8, t.tokenSlice(token), t.tokenSlice(name))) continue :decls;
         }
-        report(f, name, "{s} is imported and never used", .{t.tokenSlice(name)});
+        try l.report(f, name, "{s} is imported and never used", .{t.tokenSlice(name)});
     }
+}
+
+/// Names std calls by convention, which no file of hark's needs to name.
+const called_by_std = [_][]const u8{ "main", "std_options", "panic", "format" };
+
+/// A name another file never says is a private name.
+fn needlessPub(l: *Lint) !void {
+    const said = try l.arena.alloc(std.StringHashMapUnmanaged(void), l.files.len);
+    for (said, l.files) |*names, f| {
+        names.* = .empty;
+        for (0..f.tree.tokens.len) |i| {
+            const token: Ast.TokenIndex = @intCast(i);
+            if (f.tree.tokenTag(token) == .identifier) try names.put(l.arena, f.tree.tokenSlice(token), {});
+        }
+    }
+    for (l.files, 0..) |*f, own| {
+        const t = f.tree;
+        for (0..t.tokens.len) |i| {
+            if (t.tokenTag(@intCast(i)) != .keyword_pub) continue;
+            var token: Ast.TokenIndex = @intCast(i + 1);
+            while (t.tokenTag(token) != .identifier) token += 1;
+            const name = t.tokenSlice(token);
+            if (holds(&called_by_std, name) or saidElsewhere(said, own, name)) continue;
+            try l.report(f, token, "pub {s} is named by no other file", .{name});
+        }
+    }
+}
+
+fn saidElsewhere(said: []const std.StringHashMapUnmanaged(void), own: usize, name: []const u8) bool {
+    for (said, 0..) |names, other| if (other != own and names.contains(name)) return true;
+    return false;
 }
 
 const shell = [_][]const u8{
@@ -513,34 +570,15 @@ const shell = [_][]const u8{
     "src/sys_linux.zig",
 };
 
-const os_surface = [_][]const []const u8{
-    &.{"posix"},
-    &.{"os"},
-    &.{"c"},
-    &.{"fs"},
-    &.{"process"},
-    &.{"Thread"},
-    &.{ "Io", "Dir" },
-    &.{ "Io", "File" },
-};
-
-fn pure(arena: Allocator, f: File) !void {
-    if (!mem.startsWith(u8, f.path, "src/") or holds(&shell, f.path)) return;
+fn shellImports(l: *Lint, f: *const File) !void {
+    if (!f.inSrc() or holds(&shell, f.path)) return;
     const t = f.tree;
-    const aliases = try stdAliases(arena, t);
-    const tests = try testRanges(arena, t);
-    nodes: for (0..t.nodes.len) |n| {
+    for (0..t.nodes.len) |n| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(n));
-        const at = t.firstToken(node);
-        for (tests) |r| if (at >= r[0] and at <= r[1]) continue :nodes;
-        if (importTarget(t, node)) |target| {
-            const path = try Io.Dir.path.resolveAlloc(arena, &.{ Io.Dir.path.dirname(f.path) orelse ".", target });
-            if (holds(&shell, path)) report(f, at, "imports {s}, which touches the OS: a pure file is handed what it needs", .{path});
-        } else if (t.nodeTag(node) == .field_access) {
-            const path = try chain(arena, t, node, aliases) orelse continue;
-            for (os_surface) |name| if (samePath(path, name))
-                report(f, t.nodeData(node).node_and_token[1], "std.{s} is the OS: only a shell file names it", .{name[name.len - 1]});
-        }
+        const target = importTarget(t, node) orelse continue;
+        const path = try Io.Dir.path.resolveAlloc(l.arena, &.{ Io.Dir.path.dirname(f.path) orelse ".", target });
+        if (holds(&shell, path) and !f.inTest(t.firstToken(node)))
+            try l.report(f, t.firstToken(node), "imports {s}, which touches the OS: a pure file is handed what it needs", .{path});
     }
 }
 
@@ -551,11 +589,11 @@ const knots = [_][]const []const u8{
 };
 
 /// A cycle makes its files one unit; outside a named knot that is an accident.
-fn cycles(arena: Allocator, files: []const File) !void {
-    const reach = try reaches(arena, try imports(arena, files));
-    for (files, 0..) |f, i| for (files[i + 1 ..], i + 1..) |g, j| {
+fn cycles(l: *Lint) !void {
+    const reach = try reaches(l.arena, try imports(l.arena, l.files));
+    for (l.files, 0..) |*f, i| for (l.files[i + 1 ..], i + 1..) |g, j| {
         if (!reach[i].isSet(j) or !reach[j].isSet(i)) continue;
-        if (!knotted(f.path, g.path)) report(f, 0, "in an import cycle with {s}, outside a named knot", .{g.path});
+        if (!knotted(f.path, g.path)) try l.report(f, 0, "in an import cycle with {s}, outside a named knot", .{g.path});
     };
 }
 
@@ -570,14 +608,14 @@ fn holds(paths: []const []const u8, path: []const u8) bool {
 }
 
 /// Tests are found by reachability from root.zig alone.
-fn listed(arena: Allocator, files: []const File) !void {
-    const edges = try imports(arena, files);
-    const root = for (files, 0..) |f, i| {
+fn listed(l: *Lint) !void {
+    const edges = try imports(l.arena, l.files);
+    const root = for (l.files, 0..) |f, i| {
         if (mem.eql(u8, f.path, "src/root.zig")) break i;
     } else return;
-    for (files, 0..) |f, i| {
-        if (i == root or !mem.startsWith(u8, f.path, "src/") or mem.eql(u8, f.path, "src/main.zig")) continue;
-        if (mem.findScalar(usize, edges[root], i) == null) report(f, 0, "not listed in src/root.zig: its tests never run", .{});
+    for (l.files, 0..) |*f, i| {
+        if (i == root or !f.inSrc() or mem.eql(u8, f.path, "src/main.zig")) continue;
+        if (mem.findScalar(usize, edges[root], i) == null) try l.report(f, 0, "not listed in src/root.zig: its tests never run", .{});
     }
 }
 
@@ -631,4 +669,116 @@ fn load(arena: Allocator, io: Io, path: []const u8) Io.Dir.ReadFileAllocError!As
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return mem.order(u8, a, b) == .lt;
+}
+
+fn expect(rule: Rule, want: usize, samples: []const [2][]const u8) !void {
+    return expectWith(rule, want, samples, "");
+}
+
+fn expectWith(rule: Rule, want: usize, samples: []const [2][]const u8, std_source: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = try arena.alloc(File, samples.len);
+    for (files, samples) |*f, s| f.* = try .init(arena, s[0], try Ast.parse(arena, try arena.dupeSentinel(u8, s[1], 0), .{}));
+    var lib: Std = .{ .arena = arena, .io = std.testing.io, .dir = "std" };
+    const std_tree = try arena.create(Ast);
+    std_tree.* = try Ast.parse(arena, try arena.dupeSentinel(u8, std_source, 0), .{});
+    try lib.trees.put(arena, "std/std.zig", std_tree);
+    var l: Lint = .{ .arena = arena, .files = files, .enums = try ownEnums(arena, files), .lib = &lib };
+    try rule.run(&l);
+    if (l.problems.items.len == want) return;
+    for (l.problems.items) |p| std.debug.print("{s}\n", .{p});
+    std.debug.print("{d} problems, expected {d}\n", .{ l.problems.items.len, want });
+    return error.TestUnexpectedResult;
+}
+
+test header {
+    try expect(.{ .each = header }, 0, &.{.{ "a.zig", "//! a\nconst x = 1;\n" }});
+    try expect(.{ .each = header }, 1, &.{.{ "a.zig", "/// a\nconst x = 1;\n" }});
+}
+
+test trailing {
+    try expect(.{ .each = trailing }, 1, &.{.{ "a.zig", "const x = 1; // one\n" }});
+    try expect(.{ .each = trailing }, 0, &.{.{ "a.zig", "// one\nconst x = 1;\nconst y = \"//\";\n" }});
+    try expect(.{ .each = trailing }, 0, &.{.{ "a.zig", "test {\n    _ = 1; // fine in a test\n}\n" }});
+}
+
+test switches {
+    const closed = "const E = enum { a, b, c };\n";
+    try expect(.{ .each = switches }, 1, &.{.{ "a.zig", closed ++ "fn f(e: E) u8 {\n    return switch (e) {\n        .a => 1,\n        else => 2,\n    };\n}\n" }});
+    try expect(.{ .each = switches }, 0, &.{.{ "a.zig", closed ++ "fn f(e: E) u8 {\n    return switch (e) {\n        .a => 1,\n        inline else => 2,\n    };\n}\n" }});
+    try expect(.{ .each = switches }, 0, &.{.{ "a.zig", "const E = enum(u8) { a, b, _ };\nfn f(e: E) u8 {\n    return switch (e) {\n        .a => 1,\n        else => 2,\n    };\n}\n" }});
+    try expect(.{ .each = switches }, 0, &.{.{ "a.zig", "fn f(e: anytype) u8 {\n    return switch (e) {\n        .z => 1,\n        else => 2,\n    };\n}\n" }});
+}
+
+test deprecated {
+    const lib = "/// Deprecated: use b.\npub const a = 1;\npub const b = 2;\n";
+    try expectWith(.{ .each = deprecated }, 1, &.{.{ "a.zig", "const std = @import(\"std\");\nconst x = std.a;\n" }}, lib);
+    try expectWith(.{ .each = deprecated }, 1, &.{.{ "a.zig", "const s = @import(\"std\");\nconst x = s.a;\n" }}, lib);
+    try expectWith(.{ .each = deprecated }, 0, &.{.{ "a.zig", "const std = @import(\"std\");\nconst x = std.b;\n" }}, lib);
+}
+
+test constCast {
+    try expect(.{ .each = constCast }, 1, &.{.{ "a.zig", "fn f(x: *const u8) *u8 {\n    return @constCast(x);\n}\n" }});
+}
+
+test anyError {
+    try expect(.{ .each = anyError }, 1, &.{.{ "a.zig", "fn f() anyerror!void {}\n" }});
+    try expect(.{ .each = anyError }, 0, &.{.{ "a.zig", "test {\n    const e: anyerror = error.A;\n    _ = e;\n}\n" }});
+}
+
+test banned {
+    const std_import = "const std = @import(\"std\");\n";
+    const seeded = std_import ++ "const M = std.StringHashMapUnmanaged(u8);\n";
+    try expect(.{ .each = banned }, 1, &.{.{ "src/a.zig", seeded }});
+    try expect(.{ .each = banned }, 0, &.{.{ "bench/a.zig", seeded }});
+    try expect(.{ .each = banned }, 1, &.{.{ "src/a.zig", std_import ++ "test {\n    _ = std.StringHashMapUnmanaged(u8);\n}\n" }});
+    const page = std_import ++ "const heap = std.heap;\nconst a = heap.page_allocator;\n";
+    try expect(.{ .each = banned }, 1, &.{.{ "src/a.zig", page }});
+    try expect(.{ .each = banned }, 0, &.{.{ "src/slab.zig", page }});
+    try expect(.{ .each = banned }, 0, &.{.{ "src/a.zig", std_import ++ "test {\n    _ = std.heap.page_allocator;\n}\n" }});
+    const os = std_import ++ "const posix = std.posix;\n";
+    try expect(.{ .each = banned }, 1, &.{.{ "src/a.zig", os }});
+    try expect(.{ .each = banned }, 0, &.{.{ "src/edge.zig", os }});
+}
+
+test shape {
+    try expect(.{ .each = shape }, 1, &.{.{ "a.zig", "fn f(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) void {}\n" }});
+    const deep = "fn f(x: bool) void {\n    if (x) if (x) if (x) if (x) if (x) {};\n}\n";
+    try expect(.{ .each = shape }, 1, &.{.{ "a.zig", deep }});
+    const chained = "fn f(x: u8) void {\n    if (x == 1) {} else if (x == 2) {} else if (x == 3) {} else if (x == 4) {} else if (x == 5) {}\n}\n";
+    try expect(.{ .each = shape }, 0, &.{.{ "a.zig", chained }});
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(std.testing.allocator);
+    try long.appendSlice(std.testing.allocator, "fn f() void {\n");
+    for (0..101) |_| try long.appendSlice(std.testing.allocator, "    _ = 1;\n\n");
+    try long.appendSlice(std.testing.allocator, "}\n");
+    try expect(.{ .each = shape }, 1, &.{.{ "a.zig", long.items }});
+}
+
+test unusedImports {
+    try expect(.{ .each = unusedImports }, 1, &.{.{ "a.zig", "const std = @import(\"std\");\n" }});
+    try expect(.{ .each = unusedImports }, 0, &.{.{ "a.zig", "const std = @import(\"std\");\nconst m = std.mem;\n" }});
+}
+
+test needlessPub {
+    try expect(.{ .across = needlessPub }, 1, &.{ .{ "a.zig", "pub fn f() void {}\n" }, .{ "b.zig", "const x = 1;\n" } });
+    try expect(.{ .across = needlessPub }, 0, &.{ .{ "a.zig", "pub fn f() void {}\npub fn main() void {}\n" }, .{ "b.zig", "const x = a.f;\n" } });
+}
+
+test shellImports {
+    const edge = "const edge = @import(\"edge.zig\");\n";
+    try expect(.{ .each = shellImports }, 1, &.{.{ "src/a.zig", edge }});
+    try expect(.{ .each = shellImports }, 0, &.{.{ "src/serve.zig", edge }});
+    try expect(.{ .each = shellImports }, 0, &.{.{ "src/a.zig", "test {\n    _ = @import(\"edge.zig\");\n}\n" }});
+}
+
+test cycles {
+    try expect(.{ .across = cycles }, 1, &.{ .{ "src/a.zig", "const b = @import(\"b.zig\");\n" }, .{ "src/b.zig", "const a = @import(\"a.zig\");\n" } });
+    try expect(.{ .across = cycles }, 0, &.{ .{ "src/walk.zig", "const t = @import(\"trust.zig\");\n" }, .{ "src/trust.zig", "const w = @import(\"walk.zig\");\n" } });
+}
+
+test listed {
+    try expect(.{ .across = listed }, 1, &.{ .{ "src/root.zig", "test {\n    _ = @import(\"a.zig\");\n}\n" }, .{ "src/a.zig", "" }, .{ "src/b.zig", "" } });
 }
