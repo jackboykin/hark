@@ -12,9 +12,10 @@
 //!   hashes, std's allocators outside slab.zig, and the OS outside the shell.
 //! - A function or test is at most 100 lines of code, nests control flow at
 //!   most 4 deep, and takes at most 7 parameters.
-//! - A `pub` declaration is named by another file.
-//! - No import cycle outside the named knots, and no import left unused.
-//! - No file under src/ but a shell file imports one, outside a test.
+//! - Nothing private goes unused, and a `pub` declaration is named by
+//!   another file.
+//! - No import cycle outside the named knots, and no file under src/ but a
+//!   shell file imports one, outside a test.
 //! - Every file under src/ is listed in root.zig, or its tests never run.
 
 const std = @import("std");
@@ -68,7 +69,7 @@ const rules = [_]Rule{
     .{ .each = anyError },
     .{ .each = banned },
     .{ .each = shape },
-    .{ .each = unusedImports },
+    .{ .each = unused },
     .{ .each = shellImports },
     .{ .across = needlessPub },
     .{ .across = cycles },
@@ -506,19 +507,38 @@ fn within(span: [2]Ast.TokenIndex, first: Ast.TokenIndex, last: Ast.TokenIndex) 
     return span[0] >= first and span[1] <= last;
 }
 
-/// An import nothing reads claims a dependency the file does not have.
-fn unusedImports(l: *Lint, f: *const File) !void {
+/// The compiler never analyses what nothing reaches, so it never reports it.
+fn unused(l: *Lint, f: *const File) !void {
     const t = f.tree;
-    decls: for (t.rootDecls()) |d| {
-        const v = t.fullVarDecl(d) orelse continue;
-        if (v.visib_token != null or importTarget(t, v.ast.init_node.unwrap() orelse continue) == null) continue;
-        const name = v.ast.mut_token + 1;
-        for (0..t.tokens.len) |i| {
-            const token: Ast.TokenIndex = @intCast(i);
-            if (token != name and t.tokenTag(token) == .identifier and mem.eql(u8, t.tokenSlice(token), t.tokenSlice(name))) continue :decls;
-        }
-        try l.report(f, name, "{s} is imported and never used", .{t.tokenSlice(name)});
+    var said: std.StringHashMapUnmanaged(u32) = .empty;
+    for (0..t.tokens.len) |i| if (t.tokenTag(@intCast(i)) == .identifier) {
+        const entry = try said.getOrPutValue(l.arena, t.tokenSlice(@intCast(i)), 0);
+        entry.value_ptr.* += 1;
+    };
+    for (0..t.nodes.len) |n| {
+        var buf: [2]Ast.Node.Index = undefined;
+        const c = t.fullContainerDecl(&buf, @fromBackingInt(@intCast(n))) orelse continue;
+        try unsaid(l, f, &said, c.ast.members);
     }
+}
+
+fn unsaid(l: *Lint, f: *const File, said: *const std.StringHashMapUnmanaged(u32), decls: []const Ast.Node.Index) !void {
+    for (decls) |d| {
+        const name = private(f.tree, d) orelse continue;
+        if (said.get(f.tree.tokenSlice(name)).? == 1) try l.report(f, name, "{s} is never used", .{f.tree.tokenSlice(name)});
+    }
+}
+
+fn private(t: Ast, decl: Ast.Node.Index) ?Ast.TokenIndex {
+    if (t.fullVarDecl(decl)) |v| {
+        if (v.visib_token != null or v.extern_export_token != null) return null;
+        return v.ast.mut_token + 1;
+    }
+    if (t.nodeTag(decl) != .fn_decl) return null;
+    var buf: [1]Ast.Node.Index = undefined;
+    const p = t.fullFnProto(&buf, t.nodeData(decl).node_and_node[0]).?;
+    if (p.visib_token != null or p.extern_export_inline_token != null) return null;
+    return p.name_token;
 }
 
 /// Names std calls by convention, which no file of hark's needs to name.
@@ -757,9 +777,11 @@ test shape {
     try expect(.{ .each = shape }, 1, &.{.{ "a.zig", long.items }});
 }
 
-test unusedImports {
-    try expect(.{ .each = unusedImports }, 1, &.{.{ "a.zig", "const std = @import(\"std\");\n" }});
-    try expect(.{ .each = unusedImports }, 0, &.{.{ "a.zig", "const std = @import(\"std\");\nconst m = std.mem;\n" }});
+test unused {
+    try expect(.{ .each = unused }, 1, &.{.{ "a.zig", "fn f() void {}\n" }});
+    try expect(.{ .each = unused }, 1, &.{.{ "a.zig", "const std = @import(\"std\");\n" }});
+    try expect(.{ .each = unused }, 1, &.{.{ "a.zig", "pub const S = struct {\n    fn g() void {}\n};\n" }});
+    try expect(.{ .each = unused }, 0, &.{.{ "a.zig", "pub fn f() void {\n    const x = 1;\n    _ = x;\n    g();\n}\nfn g() void {}\n" }});
 }
 
 test needlessPub {
