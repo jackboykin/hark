@@ -10,6 +10,7 @@
 //! - No `anyerror` outside a test.
 //! - Nothing under src/ names what `bans` forbids it: std's fixed-seed string
 //!   hashes, std's allocators outside slab.zig, and the OS outside the shell.
+//! - A field a file owns is reached only from that file.
 //! - A function or test is at most 100 lines of code, nests control flow at
 //!   most 4 deep, and takes at most 7 parameters.
 //! - Nothing private goes unused, and a `pub` declaration is named by
@@ -69,6 +70,7 @@ const rules = [_]Rule{
     .{ .each = constCast },
     .{ .each = anyError },
     .{ .each = banned },
+    .{ .each = owned },
     .{ .each = shape },
     .{ .each = unused },
     .{ .each = shellImports },
@@ -435,6 +437,19 @@ fn samePath(a: []const []const u8, b: []const []const u8) bool {
     return true;
 }
 
+const owned_fields = [_]struct { field: []const u8, owner: []const u8 }{
+    .{ .field = "settlement", .owner = "src/graph.zig" },
+};
+
+fn owned(l: *Lint, f: *const File) !void {
+    for (1..f.tree.tokens.len) |i| {
+        const token: Ast.TokenIndex = @intCast(i);
+        if (f.tree.tokenTag(token) != .identifier or f.tree.tokenTag(token - 1) != .period) continue;
+        for (owned_fields) |o| if (!mem.eql(u8, f.path, o.owner) and mem.eql(u8, f.tree.tokenSlice(token), o.field))
+            try l.report(f, token, "{s} is {s}'s: reach it through what that file offers", .{ o.field, o.owner });
+    }
+}
+
 const max_lines = 100;
 const max_depth = 4;
 const max_params = 7;
@@ -646,6 +661,7 @@ fn named(l: *Lint) !void {
     try lists.appendSlice(l.arena, &shell);
     for (knots) |knot| try lists.appendSlice(l.arena, knot);
     for (bans) |ban| try lists.appendSlice(l.arena, ban.exempt);
+    for (owned_fields) |o| try lists.append(l.arena, o.owner);
     for (lists.items, 0..) |path, i| {
         if (holds(lists.items[0..i], path)) continue;
         for (l.files) |f| {
@@ -776,6 +792,12 @@ test banned {
     const os = std_import ++ "const posix = std.posix;\n";
     try expect(.{ .each = banned }, 1, &.{.{ "src/a.zig", os }});
     try expect(.{ .each = banned }, 0, &.{.{ "src/edge.zig", os }});
+}
+
+test owned {
+    const reads = "fn f(c: anytype) void {\n    _ = c.settlement;\n}\n";
+    try expect(.{ .each = owned }, 1, &.{.{ "src/walk.zig", reads }});
+    try expect(.{ .each = owned }, 0, &.{.{ "src/graph.zig", reads }});
 }
 
 test shape {
